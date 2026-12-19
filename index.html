@@ -8035,6 +8035,8 @@ function buildMiniCaveHtml(cave,srcPos,dstPos,virtualPositions=[],interactiveKey
   const isVrac=!!cave.vrac;
   const srcSet=new Set(Array.isArray(srcPos)?srcPos.filter(Boolean):srcPos?[srcPos]:[]);
   const virtSet=new Set(Array.isArray(virtualPositions)?virtualPositions:virtualPositions.map?.(v=>typeof v==='string'?v:v.position)||[]);
+  // Repérage tenant compte de la profondeur : "pos|dN" = emplacement exact ; "pos" seul = avant (d0) uniquement
+  const hit=(set,pos,dv)=>set.has(pos+'|d'+dv)||(dv===0&&set.has(pos));
   // Taille auto selon la largeur disponible (demi-modale dans la vue transfert)
   const maxCols=cave.clayettes.reduce((m,cl)=>Math.max(m,isVrac?VRAC_COLS:cl.cols),1);
   const availW=Math.min(window.innerWidth,560)/2-32;
@@ -8062,9 +8064,9 @@ function buildMiniCaveHtml(cave,srcPos,dstPos,virtualPositions=[],interactiveKey
           const posKey=clDepthM===2?`${pos}|d${dv}`:pos;
           let type='empty';
           if(forcedPos&&(posKey===forcedPos||(forcedPos===pos&&dv===0))) type='forced';
-          else if(srcSet.has(pos))  type='src';
-          else if(pos===dstPos)     type='dst';
-          else if(virtSet.has(pos)) type='virtual';
+          else if(hit(srcSet,pos,dv))  type='src';
+          else if(dstPos&&(dstPos===pos+'|d'+dv||(dv===0&&dstPos===pos))) type='dst';
+          else if(hit(virtSet,pos,dv)) type='virtual';
           else if(w)                type='wine';
           const clickable=interactiveKey&&type==='empty';
           const isForcedSlot=interactiveKey&&type==='forced';
@@ -8121,7 +8123,8 @@ function buildTransferRecoHtml(){
       <button onclick="downloadTransferPdf()" style="background:var(--rouge-m);color:#fff;border:none;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer;">📄 PDF</button>
       <button onclick="transferRecoSuggestions=null;_transferForcedPos={};renderTransfer()" style="background:var(--paper2);color:var(--ink2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;">🔄 Réanalyser</button>
     </div>
-  </div>`;
+  </div>
+  <button onclick="executeAllTransfers()" style="width:100%;background:#2E7D32;color:#fff;border:none;border-radius:10px;padding:12px;font-size:14px;font-weight:700;cursor:pointer;margin-bottom:14px;">✅ Transférer tout (${transferRecoSuggestions.length})</button>`;
   const _plan=_transferPlan();
   transferRecoSuggestions.forEach((s,idx)=>{
     const wine=db.wines.find(w=>w.id===s.wineId);
@@ -8144,15 +8147,15 @@ function buildTransferRecoHtml(){
         <span style="display:flex;align-items:center;gap:4px;">${_dot(9,'forced')} Manuel</span>
         <span style="display:flex;align-items:center;gap:4px;"><div style="width:9px;height:9px;border-radius:2px;background:rgba(34,120,220,.12);border:1px dashed #4488FF;display:inline-block;"></div> Libre</span>
       </div>
-      ${(()=>{const fPos=_transferForcedPos['reco_'+idx]||null;const activePos=fPos||s.targetPos;return`<div style="display:flex;gap:8px;align-items:flex-start;margin-bottom:6px;">
+      ${(()=>{const fPos=_transferForcedPos['reco_'+idx]||null;const activePos=fPos||s.targetPos;const _pl=_plan.find(q=>q.idx===idx);return`<div style="display:flex;gap:8px;align-items:flex-start;margin-bottom:6px;">
         <div style="flex:1;min-width:0;overflow:hidden;">
           <div style="font-size:10px;font-weight:600;color:var(--ink3);margin-bottom:4px;">SOURCE · ${srcCave.name}</div>
-          ${buildMiniCaveHtml(srcCave,wine.position,null)}
+          ${buildMiniCaveHtml(srcCave,wine.position?wine.position+'|d'+(wine.depth||0):null,null)}
         </div>
         <div style="font-size:20px;color:var(--ink3);align-self:center;padding-top:12px;">→</div>
         <div style="flex:1;min-width:0;overflow:hidden;">
           <div style="font-size:10px;font-weight:600;color:var(--ink3);margin-bottom:4px;">CIBLE · ${dstCave.name}</div>
-          ${buildMiniCaveHtml(dstCave,null,fPos?null:s.targetPos,(transferRecoVirtuals[s.targetCaveId]||[]).filter(v=>v.position!==s.targetPos).map(v=>v.position),'reco_'+idx,fPos)}
+          ${buildMiniCaveHtml(dstCave,null,fPos?null:(_pl?_pl.dstPos+'|d'+_pl.dstDepth:s.targetPos),_plan.filter(q=>q.idx!==idx&&q.dst.id===s.targetCaveId).map(q=>q.dstPos+'|d'+q.dstDepth),'reco_'+idx,fPos)}
         </div>
       </div>
       ${fPos?`<div style="font-size:11px;color:#2255CC;padding:5px 8px;background:rgba(34,85,204,.07);border-radius:7px;margin-bottom:6px;">📌 Position forcée : ${fPos} — <button onclick="setTransferForcedPos('reco_${idx}','${fPos}')" style="background:none;border:none;color:#E53935;font-size:11px;cursor:pointer;padding:0;">✕ Annuler</button></div>`:'' }
@@ -8579,9 +8582,9 @@ function buildTransferManualHtml(){
           const forcedKey=p.forcedKey||activePos; // "pos|dN" pour le toggle
           const cp=couleurPastille(wine.couleur);
           // Mini-schéma : positions des autres vins planifiés comme virtuelles
-          const otherPos=algoPlanned.filter(x=>x.wineId!==wine.id).map(x=>x.pos);
+          const otherPos=algoPlanned.filter(x=>x.wineId!==wine.id).map(x=>x.pos+'|d'+(x.depth||0));
           const fPos=forced?forcedKey:null; // passe la clé depth-aware à buildMiniCaveHtml
-          const dstPosForDot=forced?null:activePos;
+          const dstPosForDot=forced?null:activePos+'|d'+(p.depth||0);
           h+=`<div style="border:1px solid ${forced?'#4488FF':' var(--border)'};border-radius:12px;padding:10px 10px 8px;margin-top:8px;background:${forced?'rgba(34,85,204,.04)':'var(--white)'};">
             <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
               ${cp}
@@ -8594,7 +8597,7 @@ function buildTransferManualHtml(){
             <div style="display:flex;gap:8px;align-items:flex-start;">
               <div style="flex:1;min-width:0;overflow:hidden;">
                 <div style="font-size:9px;font-weight:600;color:var(--ink4);margin-bottom:3px;">SOURCE</div>
-                ${buildMiniCaveHtml(srcCave,wine.position,null)}
+                ${buildMiniCaveHtml(srcCave,wine.position?wine.position+'|d'+(wine.depth||0):null,null)}
               </div>
               <div style="font-size:16px;color:var(--ink3);align-self:center;padding-top:10px;">→</div>
               <div style="flex:1;min-width:0;overflow:hidden;">
@@ -8915,6 +8918,38 @@ function buildTransferPdf(){
   const total=pdf.count();
   for(let i=0;i<total;i++){pdf.use(i);pdf.text(W-M,H-M+4,`Page ${i+1}/${total}`,8,{align:'r',color:'#9A8070'});}
   return pdf.build();
+}
+
+// Transfère d'un coup toutes les bouteilles recommandées, aux emplacements affichés (et prévus dans le PDF)
+function executeAllTransfers(){
+  const plan=_transferPlan();
+  if(!plan.length){showToast('⚠️ Aucun transfert à effectuer');return;}
+  if(!confirm(`Transférer les ${plan.length} bouteille${plan.length>1?'s':''} recommandée${plan.length>1?'s':''} ?\n\nLes schémas changeront après le transfert : télécharge le PDF avant si tu en as besoin.`))return;
+  const done=new Set();let skipped=0;
+  plan.forEach(it=>{
+    const wine=db.wines.find(w=>w.id===it.wine.id);
+    if(!wine){skipped++;return;}
+    const busy=db.wines.find(w=>w.id!==wine.id&&w.caveId===it.dst.id&&w.position===it.dstPos&&(w.depth||0)===it.dstDepth);
+    if(busy){skipped++;return;}
+    cascadeAfterRemoval(wine);
+    wine.caveId=it.dst.id;
+    wine.position=it.dstPos;
+    wine.depth=it.dstDepth;
+    done.add(it.idx);
+  });
+  if(done.size)dbSave();
+  // On garde seulement les suggestions non exécutées (et leurs positions forcées, ré-indexées)
+  const keep=[],nf={};
+  (transferRecoSuggestions||[]).forEach((sg,i)=>{
+    if(done.has(i))return;
+    const f=_transferForcedPos['reco_'+i];
+    if(f)nf['reco_'+keep.length]=f;
+    keep.push(sg);
+  });
+  transferRecoSuggestions=keep;_transferForcedPos=nf;transferRecoVirtuals={};
+  showToast(done.size?`✅ ${done.size} bouteille${done.size>1?'s':''} transférée${done.size>1?'s':''}${skipped?` · ${skipped} ignorée${skipped>1?'s':''} (emplacement pris)`:''}`:'⚠️ Aucun transfert effectué (emplacements déjà pris)');
+  renderTransfer();
+  if(currentPage==='cave')renderCavePage();
 }
 
 async function downloadTransferPdf(){
