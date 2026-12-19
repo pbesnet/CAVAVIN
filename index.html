@@ -6101,6 +6101,7 @@ function renderInv(){
     byCave[cid].push(w);
   });
 
+  const _miniCache={};
   list.innerHTML=Object.entries(byCave).map(([cid,caveWines])=>{
     const cave=getCave(parseInt(cid));
     const cnt=c=>caveWines.filter(w=>w.couleur===c).length;
@@ -6120,13 +6121,72 @@ function renderInv(){
         <div class="wc-name" style="display:flex;align-items:center;gap:5px;">${w.nom||'—'}${w.couleur==='rhum'?'':(maturiteDot(w))}</div>
         <div class="wc-meta">${w.couleur==='rhum'?[w.rhumType,w.distillerie,w.pays].filter(Boolean).join(' · '):[w.millesime,w.region,w.appellation].filter(Boolean).join(' · ')}</div>
       </div>
+      ${_invMiniSchema(w,_miniCache)}
       <div style="display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0;">
         <div style="font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;">${w.prix?`${w.prixIA?'<span title="Prix estimé par IA" style="color:var(--ink3)">~</span>':''}${w.prix} €`:'<span style="color:var(--ink3);font-weight:400;font-size:11px;">— €</span>'}</div>
-        <div style="font-size:11px;background:var(--paper2);padding:3px 8px;border-radius:99px;color:var(--ink2);font-weight:600;">${_winePos(w)}</div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          ${(()=>{const vr=db.caves.find(c=>c.vrac);return(vr&&w.caveId===vr.id)?'':`<button title="Transférer en Cave Vrac" onclick="event.stopPropagation();transferToVrac(${w.id})" style="pointer-events:auto;font-size:10px;line-height:1;background:transparent;border:1px solid var(--border);border-radius:99px;padding:4px 8px;color:var(--ink3);font-weight:600;cursor:pointer;">📦 Vrac</button>`;})()}
+          <div style="font-size:11px;background:var(--paper2);padding:3px 8px;border-radius:99px;color:var(--ink2);font-weight:600;">${_winePos(w)}</div>
+        </div>
       </div>
     </div>`).join('');
     return header+rows;
   }).join('<hr style="border:none;border-top:1px solid var(--border);margin:8px 0;">');
+}
+
+// Mini schéma (vignette fixe 56x36) de l'emplacement d'une bouteille dans sa cave, pour les lignes d'inventaire.
+// Le fond (cases occupées/libres) est calculé une fois par cave puis réutilisé ; seul le point cible change.
+function _invMiniSchema(w,cache){
+  const cave=getCave(w.caveId);
+  if(!cave||cave.vrac||!w.position)return '';
+  let m=cache[cave.id];
+  if(!m){
+    const occ=new Set(winesOfCave(cave.id).map(x=>x.position+'|d'+(x.depth||0)));
+    const maxCols=cave.clayettes.reduce((a,cl)=>Math.max(a,cl.cols),1);
+    let y=0,body='';const at={};
+    cave.clayettes.forEach((cl,ci)=>{
+      const two=(cl.depth||1)===2;
+      for(let r=0;r<cl.rows;r++){
+        const lv=two?[1,0]:[0];
+        for(const dv of lv){
+          for(let c=0;c<cl.cols;c++){
+            const pos=mkPos(ci,r,c);
+            const used=occ.has(pos+'|d'+dv)||(!two&&occ.has(pos+'|d0'));
+            at[pos+'|d'+dv]=[c+.5,y+.5];
+            body+=`<circle cx="${c+.5}" cy="${y+.5}" r=".38" style="fill:${used?'var(--ink4)':'var(--paper3)'};${used?'opacity:.85':''}"/>`;
+          }
+          y+=1;
+        }
+      }
+      y+=.7; // séparation entre clayettes
+    });
+    m=cache[cave.id]={body,at,W:maxCols,H:Math.max(1,y-.7)};
+  }
+  const t=m.at[w.position+'|d'+(w.depth||0)]||m.at[w.position+'|d0'];
+  if(!t)return '';
+  const mark=`<circle cx="${t[0]}" cy="${t[1]}" r="1.6" style="fill:#fff"/><circle cx="${t[0]}" cy="${t[1]}" r="1.25" style="fill:#1A8840"/>`;
+  return `<svg viewBox="-1 -1 ${m.W+2} ${m.H+2}" preserveAspectRatio="xMidYMid meet" width="56" height="36" style="flex-shrink:0;display:block;pointer-events:none;" aria-hidden="true">${m.body}${mark}</svg>`;
+}
+
+// Envoie une bouteille de l'inventaire en Cave Vrac (placement automatique)
+function transferToVrac(wineId){
+  const wine=db.wines.find(w=>w.id===wineId);
+  if(!wine){showToast('⚠️ Vin introuvable');return;}
+  ensureVracCave();
+  const vrac=db.caves.find(c=>c.vrac);
+  if(!vrac){showToast('⚠️ Cave Vrac introuvable');return;}
+  if(wine.caveId===vrac.id){showToast('ℹ️ Déjà en Cave Vrac');return;}
+  if(!confirm(`Transférer « ${wine.nom||'(sans nom)'}${wine.millesime?' '+wine.millesime:''} » en Cave Vrac ?`))return;
+  const vp=vracNextPos(vrac);
+  cascadeAfterRemoval(wine);          // comble le trou dans la cave d'origine
+  wine.caveId=vrac.id;
+  wine.position=vp.pos;
+  wine.depth=0;
+  dbSave();
+  showToast(`📦 « ${wine.nom||'Vin'} » transféré en Cave Vrac`);
+  renderInv();
+  if(typeof updateSidebarCaves==='function')updateSidebarCaves();
+  if(currentPage==='cave')renderCavePage();
 }
 
 function exportXLS(){
@@ -8124,7 +8184,7 @@ function buildTransferRecoHtml(){
       <button onclick="transferRecoSuggestions=null;_transferForcedPos={};renderTransfer()" style="background:var(--paper2);color:var(--ink2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;">🔄 Réanalyser</button>
     </div>
   </div>
-  <button onclick="executeAllTransfers()" style="width:100%;background:#2E7D32;color:#fff;border:none;border-radius:10px;padding:12px;font-size:14px;font-weight:700;cursor:pointer;margin-bottom:14px;">✅ Transférer tout (${transferRecoSuggestions.length})</button>`;
+  ${transferRecoSuggestions.length>1?`<div style="display:flex;justify-content:flex-end;margin:-4px 0 12px;"><button onclick="executeAllTransfers()" style="background:transparent;color:var(--rouge-m);border:1px solid var(--rouge-m);border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;">Transférer tout (${transferRecoSuggestions.length})</button></div>`:''}`;
   const _plan=_transferPlan();
   transferRecoSuggestions.forEach((s,idx)=>{
     const wine=db.wines.find(w=>w.id===s.wineId);
