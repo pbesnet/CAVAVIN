@@ -6134,38 +6134,60 @@ function renderInv(){
   }).join('<hr style="border:none;border-top:1px solid var(--border);margin:8px 0;">');
 }
 
-// Mini schéma (vignette fixe 56x36) de l'emplacement d'une bouteille dans sa cave, pour les lignes d'inventaire.
+// Mini schéma de l'emplacement d'une bouteille dans sa cave (vignette de taille fixe, ne change pas la hauteur de la ligne).
+// Les clayettes sont réparties en colonnes pour remplir au mieux la vignette (cave haute et étroite → clayettes côte à côte).
 // Le fond (cases occupées/libres) est calculé une fois par cave puis réutilisé ; seul le point cible change.
 function _invMiniSchema(w,cache){
   const cave=getCave(w.caveId);
   if(!cave||cave.vrac||!w.position)return '';
+  const BW=window.innerWidth<600?80:150,BH=window.innerWidth<600?40:54;
   let m=cache[cave.id];
   if(!m){
     const occ=new Set(winesOfCave(cave.id).map(x=>x.position+'|d'+(x.depth||0)));
-    const maxCols=cave.clayettes.reduce((a,cl)=>Math.max(a,cl.cols),1);
-    let y=0,body='';const at={};
-    cave.clayettes.forEach((cl,ci)=>{
-      const two=(cl.depth||1)===2;
-      for(let r=0;r<cl.rows;r++){
-        const lv=two?[1,0]:[0];
-        for(const dv of lv){
-          for(let c=0;c<cl.cols;c++){
-            const pos=mkPos(ci,r,c);
-            const used=occ.has(pos+'|d'+dv)||(!two&&occ.has(pos+'|d0'));
-            at[pos+'|d'+dv]=[c+.5,y+.5];
-            body+=`<circle cx="${c+.5}" cy="${y+.5}" r=".38" style="fill:${used?'var(--ink4)':'var(--paper3)'};${used?'opacity:.85':''}"/>`;
+    const bl=cave.clayettes.map((cl,ci)=>({ci,cl,two:(cl.depth||1)===2,cols:cl.cols,lines:cl.rows*((cl.depth||1)===2?2:1)}));
+    const GAP=1.2;
+    // layout pour k colonnes (remplissage dans l'ordre, une colonne après l'autre)
+    const layout=k=>{
+      const per=Math.ceil(bl.length/k),colsArr=[];
+      for(let i=0;i<bl.length;i+=per)colsArr.push(bl.slice(i,i+per));
+      let x=0,H=0;const pos=[];
+      colsArr.forEach(col=>{
+        const cw=Math.max(...col.map(b=>b.cols));let y=0;
+        col.forEach(b=>{pos.push({b,x,y});y+=b.lines+GAP;});
+        H=Math.max(H,y-GAP);x+=cw+GAP*2;
+      });
+      return {pos,W:x-GAP*2,H};
+    };
+    let best=null;
+    for(let k=1;k<=bl.length;k++){
+      const L=layout(k),sc=Math.min(BW/L.W,BH/L.H);
+      if(!best||sc>best.sc+1e-6)best={L,sc};
+    }
+    const {L,sc}=best;
+    const rr=.4;let body='';const at={};
+    L.pos.forEach(({b,x,y})=>{
+      let line=0;
+      for(let r=0;r<b.cl.rows;r++){
+        for(const dv of (b.two?[1,0]:[0])){
+          for(let c=0;c<b.cols;c++){
+            const pos=mkPos(b.ci,r,c);
+            const used=occ.has(pos+'|d'+dv)||(!b.two&&occ.has(pos+'|d0'));
+            const cx=x+c+.5,cy=y+line+.5;
+            at[pos+'|d'+dv]=[cx,cy];
+            body+=`<circle cx="${cx}" cy="${cy}" r="${rr}" style="fill:${used?'var(--ink3)':'var(--paper3)'};${used?'opacity:.8':''}"/>`;
           }
-          y+=1;
+          line++;
         }
       }
-      y+=.7; // séparation entre clayettes
     });
-    m=cache[cave.id]={body,at,W:maxCols,H:Math.max(1,y-.7)};
+    m=cache[cave.id]={body,at,W:L.W,H:L.H,sc};
   }
   const t=m.at[w.position+'|d'+(w.depth||0)]||m.at[w.position+'|d0'];
   if(!t)return '';
-  const mark=`<circle cx="${t[0]}" cy="${t[1]}" r="1.6" style="fill:#fff"/><circle cx="${t[0]}" cy="${t[1]}" r="1.25" style="fill:#1A8840"/>`;
-  return `<svg viewBox="-1 -1 ${m.W+2} ${m.H+2}" preserveAspectRatio="xMidYMid meet" width="56" height="36" style="flex-shrink:0;display:block;pointer-events:none;" aria-hidden="true">${m.body}${mark}</svg>`;
+  const rm=Math.max(1.3,3.4/m.sc); // repère toujours lisible (≈3,4 px d'écran minimum)
+  const mark=`<circle cx="${t[0]}" cy="${t[1]}" r="${rm*1.35}" style="fill:#fff"/><circle cx="${t[0]}" cy="${t[1]}" r="${rm}" style="fill:#1A8840"/>`;
+  const pad=rm*1.4;
+  return `<svg viewBox="${-pad} ${-pad} ${m.W+2*pad} ${m.H+2*pad}" preserveAspectRatio="xMidYMid meet" width="${BW}" height="${BH}" style="flex-shrink:0;display:block;pointer-events:none;" aria-hidden="true">${m.body}${mark}</svg>`;
 }
 
 // Envoie une bouteille de l'inventaire en Cave Vrac (placement automatique)
@@ -8626,7 +8648,10 @@ function buildTransferManualHtml(){
         const algoVirtPositions=algoPlanned.filter(p=>!p.forced).map(p=>p.pos);
         // Positions forcées séparément
         h+=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px;">
-          <div style="font-size:12px;font-weight:600;color:var(--ink3);margin-bottom:10px;text-transform:uppercase;letter-spacing:.5px;">4 · Placement dans ${dstCave.name}</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+            <div style="font-size:12px;font-weight:600;color:var(--ink3);text-transform:uppercase;letter-spacing:.5px;">4 · Placement dans ${dstCave.name}</div>
+            <button onclick="downloadTransferPdf('manual')" style="flex-shrink:0;background:var(--paper2);color:var(--ink2);border:1px solid var(--border);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;">📄 PDF</button>
+          </div>
           <div style="display:flex;gap:10px;margin-bottom:4px;font-size:10px;color:var(--ink3);align-items:center;flex-wrap:wrap;">
             <span style="display:flex;align-items:center;gap:4px;">${_dot(9,'src')} Vin sélectionné</span>
             <span style="display:flex;align-items:center;gap:4px;">${_dot(9,'dst')} Position algo</span>
@@ -8767,6 +8792,13 @@ function _transferPlan(){
   return items;
 }
 
+// Plan du transfert manuel (mêmes champs que _transferPlan) : positions et profondeurs affichées dans l'aperçu
+function _manualTransferPlan(){
+  const src=getCave(transferManualSrcId),dst=getCave(transferManualDstId);
+  if(!src||!dst)return [];
+  return (transferManualPlanned||[]).map((p,i)=>({idx:i,wine:p.wine,src,dst,srcPos:p.wine.position||null,srcDepth:p.wine.depth||0,dstPos:p.pos,dstDepth:p.depth||0,maxD:1,s:{}}));
+}
+
 function _tpLabel(cave,pos,depth){
   const pp=pos?parsePos(pos):null;
   if(!pp)return 'non placée';
@@ -8818,8 +8850,8 @@ function _pdfDoc(){
     }};
 }
 
-function buildTransferPdf(){
-  const items=_transferPlan();
+function buildTransferPdf(itemsIn){
+  const items=itemsIn||_transferPlan();
   if(!items.length)return null;
   const pdf=_pdfDoc(),W=pdf.W,H=pdf.H,M=28;
   const COL={rouge:'#A01828',blanc:'#C89A10',rose:'#CC0050',champagne:'#7A5500',rhum:'#8A4A20'};
@@ -8849,7 +8881,7 @@ function buildTransferPdf(){
   const X={cb:M,n:M+26,vin:M+44,prio:M+274,take:M+334,arrow:M+556,put:M+572};
   const colW={vin:226,prio:56,take:214,put:214};
   const thead=y=>{
-    [['N°',X.n-6],['VIN',X.vin],['PRIORITÉ',X.prio],['PRENDRE',X.take],['RANGER',X.put]].forEach(([t,x])=>pdf.text(x,y,t,7.5,{bold:true,color:'#9A8070'}));
+    [['N°',X.n-6],['VIN',X.vin],...(items.some(i=>i.s&&i.s.urgence)?[['PRIORITÉ',X.prio]]:[]),['PRENDRE',X.take],['RANGER',X.put]].forEach(([t,x])=>pdf.text(x,y,t,7.5,{bold:true,color:'#9A8070'}));
     pdf.line(M,y+5,W-M,y+5,{stroke:'#DDD0C0',lw:.8});
   };
   pdf.page();
@@ -8869,8 +8901,8 @@ function buildTransferPdf(){
       pdf.circle(X.vin+4,y+8,3.6,{fill:COL[it.wine.couleur]||'#888888'});
       pdf.text(X.vin+12,y+11,pdf.fit(wineName(it.wine),colW.vin-14,10,true),10,{bold:true});
       pdf.text(X.vin+12,y+22,pdf.fit(it.s.raisonMaturite||'',colW.vin-14,7.5),7.5,{color:'#9A8070'});
-      const u=URG[it.s.urgence]||URG.moyenne;
-      pdf.text(X.prio,y+11,u[0],9,{bold:true,color:u[1]});
+      const u=URG[it.s.urgence];
+      if(u)pdf.text(X.prio,y+11,u[0],9,{bold:true,color:u[1]});
       pdf.text(X.take,y+11,pdf.fit(_tpLabel(it.src,it.srcPos,it.srcDepth),colW.take,9.5),9.5);
       pdf.line(X.arrow,y+8,X.arrow+11,y+8,{stroke:'#9A8070',lw:1});
       pdf.line(X.arrow+7,y+5,X.arrow+11,y+8,{stroke:'#9A8070',lw:1});pdf.line(X.arrow+7,y+11,X.arrow+11,y+8,{stroke:'#9A8070',lw:1});
@@ -9012,9 +9044,9 @@ function executeAllTransfers(){
   if(currentPage==='cave')renderCavePage();
 }
 
-async function downloadTransferPdf(){
+async function downloadTransferPdf(mode){
   try{
-    const bytes=buildTransferPdf();
+    const bytes=buildTransferPdf(mode==='manual'?_manualTransferPlan():null);
     if(!bytes){showToast('⚠️ Aucun transfert à exporter');return;}
     const name='Transferts-cave-'+new Date().toISOString().slice(0,10)+'.pdf';
     const blob=new Blob([bytes],{type:'application/pdf'});
