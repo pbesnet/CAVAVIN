@@ -1651,11 +1651,7 @@ async function loadSharedData(){
         }
       }catch(_){}
       const localJournal=localDb.journal||[];
-      const _savedRecoWE=db.recoWE||null; // préserver avant écrasement cloud
       db = remoteData;
-      // Restaurer recoWE (local-only, jamais dans Aiven)
-      if(_savedRecoWE)db.recoWE=_savedRecoWE;
-      else{try{const rw=localStorage.getItem('cavavin_reco_we');if(rw)db.recoWE=JSON.parse(rw);}catch(_){}}
       if(!db.statsAnnuelles) db.statsAnnuelles = {};
       // Fusionner statsAnnuelles : prendre le max pour chaque mois (local peut être + récent qu'Aiven)
       for(const [yr, months] of Object.entries(localStats)){
@@ -2594,8 +2590,9 @@ async function _doCloudSync(retrying=false){
 function dbLoad(){
   const stored=localStorage.getItem(lsKey());
   if(stored)try{db=JSON.parse(stored);}catch(e){}
-  // recoWE est dans sa propre clé (locale, jamais syncée cloud)
-  try{const rw=localStorage.getItem('cavavin_reco_we');if(rw&&!db.recoWE)db.recoWE=JSON.parse(rw);}catch(_){}
+  // Reco du weekend supprimée : on purge les anciens restes locaux
+  try{localStorage.removeItem('cavavin_reco_we');}catch(_){}
+  if(db&&db.recoWE)delete db.recoWE;
   ensureVracCave();
 }
 
@@ -7445,121 +7442,6 @@ function nav(page){
 }
 
 // ═══════════════════════════════════════════
-// RECO WE — Météo + IA sommelier
-// ═══════════════════════════════════════════
-function _wxIcon(c){
-  if(c===0)return'☀️';if(c<=2)return'🌤️';if(c===3)return'☁️';
-  if(c<=48)return'🌫️';if(c<=55)return'🌦️';if(c<=65)return'🌧️';
-  if(c<=77)return'❄️';if(c<=82)return'🌦️';if(c<=99)return'⛈️';return'🌡️';
-}
-function _wxLabel(c){
-  if(c===0)return'Ensoleillé';if(c<=2)return'Peu nuageux';if(c===3)return'Couvert';
-  if(c<=48)return'Brouillard';if(c<=55)return'Bruine';if(c<=65)return'Pluie';
-  if(c<=77)return'Neige';if(c<=82)return'Averses';if(c<=99)return'Orage';return'Variable';
-}
-function _getWeekendDays(){
-  const today=new Date();const d=today.getDay();
-  let daysToFri;
-  if(d===0)daysToFri=5;else if(d===6)daysToFri=6;else daysToFri=5-d;
-  if(daysToFri===0)daysToFri=7; // vendredi déjà passé → weekend suivant
-  const fri=new Date(today);fri.setDate(today.getDate()+daysToFri);
-  const sat=new Date(fri);sat.setDate(fri.getDate()+1);
-  const sun=new Date(fri);sun.setDate(fri.getDate()+2);
-  const mo=['jan','fév','mar','avr','mai','jun','jul','aoû','sep','oct','nov','déc'];
-  return{fri,sat,sun,label:`${fri.getDate()}–${sun.getDate()} ${mo[sun.getMonth()]}`,daysToFri};
-}
-function _checkAutoRecoWE(){
-  if(!_jwtToken||isDemo)return;
-  if(db.recoWE?.loading)return; // refresh déjà en cours → pas de boucle
-  const now=new Date();
-  if(now.getDay()!==3||now.getHours()<12)return; // mercredi après 12h seulement
-  const reco=db.recoWE;
-  if(reco&&reco.updatedAt){
-    const last=new Date(reco.updatedAt);
-    const thisWedNoon=new Date(now.getFullYear(),now.getMonth(),now.getDate(),12,0,0);
-    if(last>=thisWedNoon)return; // déjà fait ce mercredi
-  }
-  refreshRecoWE(true);
-}
-async function refreshRecoWE(auto=false){
-  if(!_jwtToken||isDemo)return;
-  if(!db.recoWE)db.recoWE={};
-  db.recoWE.loading=true;db.recoWE.error=null;
-  if(currentPage==='supercave')renderSupercave();
-  try{
-    // 1. Géolocalisation
-    const coords=await new Promise((res,rej)=>
-      navigator.geolocation.getCurrentPosition(res,e=>rej(new Error(
-        e.code===1?'Géolocalisation refusée — autorise l\'accès dans les réglages':'Position indisponible'
-      )),{timeout:9000,maximumAge:300000})
-    );
-    const lat=coords.coords.latitude,lon=coords.coords.longitude;
-    // 2. Nom de ville (Nominatim — gratuit)
-    let locationName=`${lat.toFixed(1)}°N, ${lon.toFixed(1)}°E`;
-    try{
-      const gr=await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=json&accept-language=fr`,{signal:AbortSignal.timeout(5000)});
-      const gd=await gr.json();
-      locationName=gd.address?.city||gd.address?.town||gd.address?.village||gd.address?.county||locationName;
-    }catch(_){}
-    // 3. Météo Open-Meteo (gratuit, sans clé API)
-    const wkd=_getWeekendDays();
-    const wr=await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weathercode,windspeed_10m_max&timezone=auto&forecast_days=14`);
-    const wd=await wr.json();
-    if(!wd.daily)throw new Error('Données météo indisponibles');
-    const times=wd.daily.time;
-    const fmtD=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-    const findIdx=d=>{const s=fmtD(d);const i=times.indexOf(s);return i>=0?i:null;};
-    const friIdx=findIdx(wkd.fri),satIdx=findIdx(wkd.sat),sunIdx=findIdx(wkd.sun);
-    if(friIdx===null)throw new Error('Prévisions insuffisantes pour ce weekend');
-    const mkDay=(label,idx)=>({label,icon:_wxIcon(wd.daily.weathercode[idx]),wxLabel:_wxLabel(wd.daily.weathercode[idx]),max:Math.round(wd.daily.temperature_2m_max[idx]),min:Math.round(wd.daily.temperature_2m_min[idx]),precip:wd.daily.precipitation_probability_max[idx]||0,wind:Math.round(wd.daily.windspeed_10m_max[idx])});
-    const weather=[mkDay('Ven',friIdx),satIdx!==null?mkDay('Sam',satIdx):null,sunIdx!==null?mkDay('Dim',sunIdx):null].filter(Boolean);
-    const avgTemp=Math.round(weather.reduce((s,d)=>s+d.max,0)/weather.length);
-    const isRainy=weather.some(d=>d.precip>50),isWarm=avgTemp>22,isCold=avgTemp<10;
-    const wxSummary=weather.map(d=>`${d.label} ${d.icon} ${d.max}°/${d.min}°C pluie ${d.precip}%`).join(' | ');
-    // 4. Contexte cave pour l'IA — avec info lieu de chaque cave pour proximité
-    const cavesInfo=db.caves.map(c=>`Cave "${c.name}"${c.lieu?' (lieu: '+c.lieu+')':''} [ID cave:${c.id}] — ${winesOfCave(c.id).length} bouteilles`).join('\n');
-    const wVin=db.wines.filter(w=>w.couleur!=='rhum'&&w.millesime);
-    const candidats=wVin.map(w=>({...w,mat:maturiteStatus(w),caveName:(db.caves.find(c=>c.id===w.caveId)||{}).name||'?',caveLieu:(db.caves.find(c=>c.id===w.caveId)||{}).lieu||''})).sort((a,b)=>{const o={apogee:0,debut_apogee:1,declin:2,maturation:3};return(o[a.mat]??4)-(o[b.mat]??4);}).slice(0,30);
-    const rhumsCtx=db.wines.filter(w=>w.couleur==='rhum').map(r=>({...r,caveName:(db.caves.find(c=>c.id===r.caveId)||{}).name||'?',caveLieu:(db.caves.find(c=>c.id===r.caveId)||{}).lieu||''})).slice(0,20);
-    const vinCtx=candidats.map(w=>`[ID:${w.id}] ${w.nom} ${w.millesime}${w.region?', '+w.region:''}${w.appellation?', '+w.appellation:''}${w.producteur?' ('+w.producteur+')':''} | cave:"${w.caveName}"${w.caveLieu?' ('+w.caveLieu+')':''} | pos:${_winePos(w)} | ${w.mat} | ${w.prix||0}€`).join('\n');
-    const rhumCtx=rhumsCtx.map(r=>`[ID:${r.id}] ${r.nom}${r.millesime?' '+r.millesime:''}${r.distillerie?', '+r.distillerie:''}${r.pays?', '+r.pays:''}${r.degre?', '+r.degre+'°':''} | cave:"${r.caveName}"${r.caveLieu?' ('+r.caveLieu+')':''} | pos:${_winePos(r)}`).join('\n');
-    const prompt=`Tu es un expert sommelier et barman créatif. Weekend du ${wkd.label} à ${locationName} :
-MÉTÉO : ${wxSummary}
-Température moyenne ${avgTemp}°C${isRainy?' — temps pluvieux et cosy':isWarm?' — temps chaud et estival':isCold?' — temps froid hivernal':' — météo douce'}
-
-CAVES DE L'UTILISATEUR :
-${cavesInfo}
-
-LOCALISATION ACTUELLE : ${locationName} (${lat.toFixed(3)}°, ${lon.toFixed(3)}°)
-IMPORTANT : L'utilisateur passe le weekend à ${locationName}. Compare ce lieu avec le lieu de chaque cave. Privilégie les vins des caves situées au même endroit ou à proximité de ${locationName}. Si aucune cave n'est proche, choisis les meilleurs vins tous caves confondus.
-
-CAVE À VINS disponibles (triées maturité, avec cave d'origine et lieu) :
-${vinCtx||'Aucun vin millésimé'}
-
-CAVE À RHUM :
-${rhumCtx||'Aucun rhum'}
-
-MISSION : Recommande 2 vins et 1 rhum parfaitement adaptés à la météo ET accessibles (cave la plus proche du lieu du weekend). Favorise apogée et début_apogée. JSON strict uniquement :
-{"conseil_general":"<phrase poétique max 18 mots>","cave_proche":"<nom de la cave la plus proche de ${locationName}>","vins":[{"id":<n>,"raison":"<max 12 mots météo/maturité>","accord":"<plat idéal>","temp_service":"<ex: 16-18°C>"},{"id":<n>,"raison":"<max 12 mots>","accord":"<plat>","temp_service":"<temp>"}],"rhum":{"id":<n>,"cocktail":"<nom cocktail ou Pure dégustation>","recette":"<2-3 ingrédients>","raison":"<max 12 mots>"}}`;
-    const aiResp=await apiCall([{role:'user',content:prompt}],600);
-    let reco;
-    try{const m=aiResp.match(/\{[\s\S]*\}/);reco=JSON.parse(m[0]);}
-    catch(e){throw new Error('Réponse IA invalide — réessaie');}
-    // 5. Enrichir avec données réelles
-    const enrich=item=>{if(!item)return null;const w=db.wines.find(x=>x.id===item.id);if(!w)return null;return{...item,nom:w.nom,millesime:w.millesime,couleur:w.couleur,region:w.region,mat:maturiteStatus(w)};};
-    db.recoWE={updatedAt:new Date().toISOString(),auto,location:locationName,lat,lon,weekend:wkd.label,weather,conseil:reco.conseil_general,caveProche:reco.cave_proche||null,vins:(reco.vins||[]).map(enrich).filter(Boolean),rhum:enrich(reco.rhum),loading:false,error:null};
-    try{localStorage.setItem('cavavin_reco_we',JSON.stringify(db.recoWE));}catch(_){}
-    dbSave();
-  }catch(e){
-    if(!db.recoWE)db.recoWE={};
-    db.recoWE.loading=false;db.recoWE.error=e.message;
-    try{localStorage.setItem('cavavin_reco_we',JSON.stringify(db.recoWE));}catch(_){}
-    dbSave();
-  }
-  if(currentPage==='supercave')renderSupercave();
-}
-
-// ═══════════════════════════════════════════
 // SUPERCAVE — Vision globale patrimoine
 // ═══════════════════════════════════════════
 function renderSupercave(){
@@ -7570,7 +7452,6 @@ function renderSupercave(){
     el.innerHTML=`<div class="empty" style="padding:60px 0;"><div class="empty-icon">🌍</div><div>Aucun vin dans vos caves</div></div>`;
     return;
   }
-  _checkAutoRecoWE();
   const total=wines.length;
   const year=new Date().getFullYear();
   const winesVin=wines.filter(w=>w.couleur!=='rhum');
@@ -7681,76 +7562,6 @@ function renderSupercave(){
     <div style="font-family:'Cormorant Garamond',serif;font-size:26px;font-weight:700;color:var(--ink);line-height:1.1;">🏠 Accueil</div>
     <div style="font-size:13px;color:var(--ink2);margin-top:4px;">${totalCaves} cave${totalCaves>1?'s':''} · ${total} bouteille${total>1?'s':''}${vracCount>0?` <span style="opacity:.6;">(dont ${vracCount} en vrac)</span>`:''}</div>
   </div>
-
-  <!-- RECO WE IA -->
-  ${(()=>{
-    const reco=db.recoWE||{};
-    const isLoading=!!reco.loading;
-    const hasReco=!isLoading&&!reco.error&&reco.vins&&reco.vins.length>0;
-    return`<div style="background:var(--white);border-radius:14px;box-shadow:var(--shadow-s);margin-bottom:12px;overflow:hidden;">
-      <!-- Bandeau titre -->
-      <div style="background:linear-gradient(to right,var(--rouge-l),var(--champ-l));padding:11px 14px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);">
-        <div>
-          <div style="font-family:'Cormorant Garamond',serif;font-size:17px;font-weight:700;color:var(--ink);line-height:1.1;">✨ Reco du weekend</div>
-          <div style="font-size:10px;color:var(--ink3);margin-top:2px;">${hasReco?`${reco.location} · ${reco.weekend}`:isLoading?'Analyse météo + cave en cours…':'Recommandation IA selon météo &amp; maturité'}</div>
-        </div>
-        <button onclick="refreshRecoWE()" ${isLoading?'disabled':''} style="background:var(--white);border:1px solid var(--border);border-radius:20px;padding:5px 11px;color:var(--ink2);font-size:11px;font-weight:600;cursor:${isLoading?'default':'pointer'};white-space:nowrap;opacity:${isLoading?.5:1};font-family:var(--font);">${isLoading?'⏳':'🔄'}</button>
-      </div>
-      <!-- Corps -->
-      <div style="padding:12px 14px 13px;">
-        ${isLoading?`
-          <div style="display:flex;gap:6px;margin-bottom:10px;">${['Ven','Sam','Dim'].map(d=>`<div style="flex:1;background:var(--paper3);border-radius:9px;height:64px;display:flex;align-items:center;justify-content:center;font-size:9px;color:var(--ink4);">${d}</div>`).join('')}</div>
-          <div style="height:12px;background:var(--paper3);border-radius:6px;margin-bottom:10px;width:65%;"></div>
-          <div style="height:48px;background:var(--paper2);border-radius:9px;margin-bottom:6px;"></div>
-          <div style="height:48px;background:var(--paper2);border-radius:9px;margin-bottom:6px;"></div>
-          <div style="height:48px;background:var(--champ-l);border-radius:9px;"></div>
-        `:reco.error?`
-          <div style="background:#FEF2F2;border:1px solid #FECACA;border-radius:9px;padding:10px 12px;font-size:12px;color:#991b1b;line-height:1.4;">⚠️ ${reco.error}</div>
-        `:hasReco?`
-          <!-- Météo strip -->
-          <div style="display:flex;gap:5px;margin-bottom:11px;">
-            ${(reco.weather||[]).map(d=>`<div style="flex:1;background:var(--paper2);border-radius:9px;padding:7px 4px;text-align:center;">
-              <div style="font-size:20px;line-height:1;">${d.icon}</div>
-              <div style="font-size:9px;color:var(--ink3);margin-top:2px;">${d.label}</div>
-              <div style="font-size:12px;font-weight:700;color:var(--ink);margin-top:1px;">${d.max}°</div>
-              <div style="font-size:9px;color:var(--ink4);">${d.precip}%💧</div>
-            </div>`).join('')}
-          </div>
-          <!-- Conseil -->
-          <div style="font-family:'Cormorant Garamond',serif;font-size:14px;font-style:italic;color:var(--ink2);margin-bottom:6px;line-height:1.45;text-align:center;">"${reco.conseil}"</div>
-          ${reco.caveProche?`<div style="text-align:center;font-size:11px;color:var(--ink3);margin-bottom:11px;">📍 Cave recommandée : <b>${reco.caveProche}</b></div>`:''}
-          <!-- Vins -->
-          ${(reco.vins||[]).map(v=>`
-          <div onclick="showDetail(${v.id})" style="display:flex;align-items:center;gap:9px;background:var(--paper2);border-radius:9px;padding:9px 11px;margin-bottom:6px;cursor:pointer;border-left:3px solid var(--rouge);" onmouseover="this.style.background='var(--paper3)'" onmouseout="this.style.background='var(--paper2)'">
-            ${couleurPastille(v.couleur)}
-            <div style="flex:1;min-width:0;">
-              <div style="font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${v.nom}${v.millesime?' '+v.millesime:''}</div>
-              <div style="font-size:10px;color:var(--ink2);margin-top:1px;">${v.raison}</div>
-              ${v.accord?`<div style="font-size:9px;color:var(--ink3);margin-top:1px;">🍽️ ${v.accord}${v.temp_service?' · '+v.temp_service:''}</div>`:''}
-            </div>
-          </div>`).join('')}
-          <!-- Rhum -->
-          ${reco.rhum?`
-          <div onclick="showDetail(${reco.rhum.id})" style="display:flex;align-items:center;gap:9px;background:var(--champ-l);border-radius:9px;padding:9px 11px;cursor:pointer;border-left:3px solid var(--champ-m);" onmouseover="this.style.filter='brightness(.96)'" onmouseout="this.style.filter='none'">
-            <span style="font-size:20px;flex-shrink:0;">🥃</span>
-            <div style="flex:1;min-width:0;">
-              <div style="font-size:12px;font-weight:700;color:var(--champ);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${reco.rhum.cocktail} · ${reco.rhum.nom}${reco.rhum.millesime?' '+reco.rhum.millesime:''}</div>
-              <div style="font-size:10px;color:var(--ink2);margin-top:1px;">${reco.rhum.recette}</div>
-              <div style="font-size:9px;color:var(--ink3);margin-top:1px;">${reco.rhum.raison}</div>
-            </div>
-          </div>`:''}
-          <!-- Horodatage -->
-          <div style="text-align:right;margin-top:8px;font-size:9px;color:var(--ink4);">${reco.auto?'🤖 auto':'✋ manuel'} · ${new Date(reco.updatedAt).toLocaleDateString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}</div>
-        `:`
-          <div style="text-align:center;padding:16px 0 8px;">
-            <div style="font-size:34px;margin-bottom:8px;">🍷🤖</div>
-            <div style="font-size:12px;color:var(--ink3);margin-bottom:14px;line-height:1.5;">L'IA analyse ta cave et la météo du WE<br>pour recommander les bouteilles parfaites</div>
-            <button onclick="refreshRecoWE()" style="background:var(--rouge);border:none;border-radius:10px;padding:10px 22px;color:#fff;font-size:13px;font-weight:700;cursor:pointer;font-family:var(--font);">✨ Générer ma reco</button>
-          </div>
-        `}
-      </div>
-    </div>`;
-  })()}
 
   <!-- KPIS -->
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:20px;">
@@ -8306,8 +8117,12 @@ function buildTransferRecoHtml(){
   }
   let h=`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
     <div style="font-weight:600;font-size:15px;color:var(--ink);">${transferRecoSuggestions.length} transfert${transferRecoSuggestions.length>1?'s':''} recommandé${transferRecoSuggestions.length>1?'s':''}</div>
-    <button onclick="transferRecoSuggestions=null;_transferForcedPos={};renderTransfer()" style="background:var(--paper2);color:var(--ink2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;">🔄 Réanalyser</button>
+    <div style="display:flex;gap:6px;">
+      <button onclick="downloadTransferPdf()" style="background:var(--rouge-m);color:#fff;border:none;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer;">📄 PDF</button>
+      <button onclick="transferRecoSuggestions=null;_transferForcedPos={};renderTransfer()" style="background:var(--paper2);color:var(--ink2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;">🔄 Réanalyser</button>
+    </div>
   </div>`;
+  const _plan=_transferPlan();
   transferRecoSuggestions.forEach((s,idx)=>{
     const wine=db.wines.find(w=>w.id===s.wineId);
     if(!wine)return;
@@ -8341,7 +8156,7 @@ function buildTransferRecoHtml(){
         </div>
       </div>
       ${fPos?`<div style="font-size:11px;color:#2255CC;padding:5px 8px;background:rgba(34,85,204,.07);border-radius:7px;margin-bottom:6px;">📌 Position forcée : ${fPos} — <button onclick="setTransferForcedPos('reco_${idx}','${fPos}')" style="background:none;border:none;color:#E53935;font-size:11px;cursor:pointer;padding:0;">✕ Annuler</button></div>`:'' }
-      <button onclick="executeTransfer(${wine.id},${s.targetCaveId},'${activePos}',${idx})" style="width:100%;background:var(--rouge-m);color:#fff;border:none;border-radius:10px;padding:10px;font-size:13px;font-weight:600;cursor:pointer;">${fPos?'📌':'✅'} Transférer vers ${activePos}</button>`})()}
+      <button onclick="executeTransfer(${wine.id},${s.targetCaveId},'${(()=>{const pl=_plan.find(q=>q.idx===idx);return(pl&&pl.maxD===2&&!String(activePos).includes('|d'))?activePos+'|d'+pl.dstDepth:activePos;})()}',${idx})" style="width:100%;background:var(--rouge-m);color:#fff;border:none;border-radius:10px;padding:10px;font-size:13px;font-weight:600;cursor:pointer;">${fPos?'📌':'✅'} Transférer vers ${activePos}</button>`})()}
     </div>`;
   });
   return h;
@@ -8809,6 +8624,9 @@ function executeTransfer(wineId,targetCaveId,targetPos,recoIdx){
   if(!wine){showToast('⚠️ Vin introuvable');return;}
   const dstCave=getCave(targetCaveId);
   if(!dstCave){showToast('⚠️ Cave cible introuvable');return;}
+  // Position transmise sous la forme "pos|dN" (profondeur AV/AR imposée) ou simplement "pos"
+  let forcedDepthE=null;
+  if(typeof targetPos==='string'&&targetPos.indexOf('|d')>=0){const _tp=targetPos.split('|d');targetPos=_tp[0];forcedDepthE=+_tp[1];}
   // Déterminer la profondeur cible (depth=2 : essayer AV d'abord)
   const pp=parsePos(targetPos);
   const dstCl=pp?dstCave.clayettes[pp.ci]:null;
@@ -8818,7 +8636,10 @@ function executeTransfer(wineId,targetCaveId,targetPos,recoIdx){
     const taken0=db.wines.find(w=>w.id!==wineId&&w.caveId===targetCaveId&&w.position===targetPos&&(w.depth||0)===0);
     const taken1=db.wines.find(w=>w.id!==wineId&&w.caveId===targetCaveId&&w.position===targetPos&&(w.depth||0)===1);
     if(taken0&&taken1){showToast('⚠️ Position déjà pleine (AV+AR) — réanalyse en cours');transferRecoSuggestions=null;transferRecoVirtuals={};renderTransfer();return;}
-    targetDepth=taken0?1:0;
+    if(forcedDepthE!==null){
+      if((forcedDepthE===0&&taken0)||(forcedDepthE===1&&taken1)){showToast('⚠️ Position déjà occupée — réanalyse en cours');transferRecoSuggestions=null;transferRecoVirtuals={};renderTransfer();return;}
+      targetDepth=forcedDepthE;
+    } else targetDepth=taken0?1:0;
   } else {
     if(db.wines.find(w=>w.id!==wineId&&w.caveId===targetCaveId&&w.position===targetPos)){
       showToast('⚠️ Position déjà occupée — réanalyse en cours');transferRecoSuggestions=null;transferRecoVirtuals={};renderTransfer();return;
@@ -8835,7 +8656,9 @@ function executeTransfer(wineId,targetCaveId,targetPos,recoIdx){
   if(recoIdx!==null&&transferRecoSuggestions){
     transferRecoSuggestions.splice(recoIdx,1);
     // Nettoyer la position forcée pour ce slot
-    delete _transferForcedPos['reco_'+recoIdx];
+    const _nf={};
+    Object.keys(_transferForcedPos).forEach(k=>{const m=k.match(/^reco_(\d+)$/);if(!m){_nf[k]=_transferForcedPos[k];return;}const i=+m[1];if(i<recoIdx)_nf[k]=_transferForcedPos[k];else if(i>recoIdx)_nf['reco_'+(i-1)]=_transferForcedPos[k];});
+    _transferForcedPos=_nf;
     // Mettre à jour les positions virtuelles : retirer celle qui vient d'être exécutée
     if(transferRecoVirtuals[targetCaveId]){
       transferRecoVirtuals[targetCaveId]=transferRecoVirtuals[targetCaveId].filter(v=>v.position!==targetPos);
@@ -8846,6 +8669,273 @@ function executeTransfer(wineId,targetCaveId,targetPos,recoIdx){
   transferManualDstId=null;
   renderTransfer();
   if(currentPage==='cave')renderCavePage();
+}
+
+// ═══════════════════════════════════════════
+// PDF DES TRANSFERTS RECOMMANDÉS (hors ligne, sans bibliothèque externe)
+// Photographie de l'état AVANT tout déplacement : à suivre bouteille par bouteille.
+// ═══════════════════════════════════════════
+
+// Plan figé des transferts : même ordre que l'écran, avec la profondeur (AV/AR) simulée
+// pour que le PDF et l'app donnent exactement le même emplacement.
+function _transferPlan(){
+  const sugs=transferRecoSuggestions||[];
+  const taken=new Set();
+  db.wines.forEach(w=>{if(w.position)taken.add(w.caveId+'|'+w.position+'|'+(w.depth||0));});
+  const items=[];
+  sugs.forEach((s,idx)=>{
+    const wine=db.wines.find(w=>w.id===s.wineId);
+    if(!wine)return;
+    const src=getCave(wine.caveId),dst=getCave(s.targetCaveId);
+    if(!src||!dst)return;
+    const raw=String(_transferForcedPos['reco_'+idx]||s.targetPos||'');
+    const parts=raw.split('|d');
+    const tp=parts[0];
+    const pp=parsePos(tp);
+    const maxD=pp?(dst.clayettes[pp.ci]?.depth||1):1;
+    let depth=0;
+    if(maxD===2){
+      if(parts[1]!==undefined)depth=+parts[1];
+      else depth=taken.has(dst.id+'|'+tp+'|0')?1:0;
+    }
+    taken.add(dst.id+'|'+tp+'|'+depth);
+    items.push({idx,wine,src,dst,srcPos:wine.position||null,srcDepth:wine.depth||0,dstPos:tp,dstDepth:depth,maxD,s});
+  });
+  return items;
+}
+
+function _tpLabel(cave,pos,depth){
+  const pp=pos?parsePos(pos):null;
+  if(!pp)return 'non placée';
+  let t=`Clayette ${pp.ci+1} · L${pp.r+1} · Col ${pp.c+1}`;
+  if((cave.clayettes[pp.ci]?.depth||1)===2)t+=(depth===0?' · AV':' · AR');
+  return t;
+}
+
+// Mini-éditeur PDF : texte Helvetica (WinAnsi), rectangles, cercles, lignes. Coordonnées depuis le haut-gauche.
+function _pdfDoc(){
+  const W=842,H=595,pages=[];let cur=null;
+  const f=n=>String(Math.round(n*100)/100);
+  const rgb=h=>{h=String(h).replace('#','');return [0,2,4].map(i=>(parseInt(h.substr(i,2),16)/255).toFixed(3)).join(' ');};
+  const CP={'€':128,'…':133,'‘':145,'’':146,'“':147,'”':148,'•':149,'–':150,'—':151,'™':153,'œ':156,'Œ':140};
+  const esc=s=>{let o='';for(const ch of String(s)){let c=ch.charCodeAt(0);
+    if(CP[ch])c=CP[ch];else if(c>255||(c>=128&&c<160))c=63;
+    if(c===40||c===41||c===92)o+='\\'+ch;else if(c<32)o+=' ';else if(c<127)o+=ch;else o+='\\'+c.toString(8).padStart(3,'0');}return o;};
+  const tw=(s,size,bold)=>String(s).length*size*(bold?.56:.5);
+  const style=o=>{let r='';
+    if(o.fill)r+=rgb(o.fill)+' rg ';
+    if(o.stroke){r+=rgb(o.stroke)+' RG '+f(o.lw||1)+' w ';r+=o.dash?`[${o.dash.join(' ')}] 0 d `:'[] 0 d ';}
+    return r;};
+  const paint=o=>o.fill&&o.stroke?'B':o.fill?'f':'S';
+  return{W,H,
+    page(){cur=[];pages.push(cur);},
+    count(){return pages.length;},
+    use(i){cur=pages[i];},
+    fit(s,w,size,bold){s=String(s);const max=Math.floor(w/(size*(bold?.56:.5)));return s.length>max?s.slice(0,Math.max(1,max-1))+'…':s;},
+    rect(x,y,w,h,o){cur.push(`q ${style(o)}${f(x)} ${f(H-y-h)} ${f(w)} ${f(h)} re ${paint(o)} Q`);},
+    circle(cx,cy,r,o){const k=.5523*r,x=cx,y=H-cy;
+      cur.push(`q ${style(o)}${f(x+r)} ${f(y)} m ${f(x+r)} ${f(y+k)} ${f(x+k)} ${f(y+r)} ${f(x)} ${f(y+r)} c ${f(x-k)} ${f(y+r)} ${f(x-r)} ${f(y+k)} ${f(x-r)} ${f(y)} c ${f(x-r)} ${f(y-k)} ${f(x-k)} ${f(y-r)} ${f(x)} ${f(y-r)} c ${f(x+k)} ${f(y-r)} ${f(x+r)} ${f(y-k)} ${f(x+r)} ${f(y)} c h ${paint(o)} Q`);},
+    line(x1,y1,x2,y2,o){cur.push(`q ${style({stroke:o.stroke,lw:o.lw,dash:o.dash})}${f(x1)} ${f(H-y1)} m ${f(x2)} ${f(H-y2)} l S Q`);},
+    text(x,y,s,size,o){o=o||{};const w=tw(s,size,o.bold);if(o.align==='c')x-=w/2;else if(o.align==='r')x-=w;
+      cur.push(`q BT /${o.bold?'F2':'F1'} ${f(size)} Tf ${rgb(o.color||'#18100A')} rg ${f(x)} ${f(H-y)} Td (${esc(s)}) Tj ET Q`);},
+    build(){
+      const objs=[null,null,null,null];const add=s=>{objs.push(s);return objs.length;};
+      const ids=[];
+      pages.forEach(ops=>{const c=ops.join('\n');const cid=add(`<< /Length ${c.length} >>\nstream\n${c}\nendstream`);
+        ids.push(add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cid} 0 R >>`));});
+      objs[0]='<< /Type /Catalog /Pages 2 0 R >>';
+      objs[1]=`<< /Type /Pages /Kids [${ids.map(i=>i+' 0 R').join(' ')}] /Count ${ids.length} >>`;
+      objs[2]='<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+      objs[3]='<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+      let out='%PDF-1.4\n';const offs=[];
+      objs.forEach((o,i)=>{offs.push(out.length);out+=`${i+1} 0 obj\n${o}\nendobj\n`;});
+      const xr=out.length;
+      out+=`xref\n0 ${objs.length+1}\n0000000000 65535 f \n`+offs.map(o=>String(o).padStart(10,'0')+' 00000 n \n').join('')+`trailer\n<< /Size ${objs.length+1} /Root 1 0 R >>\nstartxref\n${xr}\n%%EOF`;
+      const u=new Uint8Array(out.length);for(let i=0;i<out.length;i++)u[i]=out.charCodeAt(i)&255;return u;
+    }};
+}
+
+function buildTransferPdf(){
+  const items=_transferPlan();
+  if(!items.length)return null;
+  const pdf=_pdfDoc(),W=pdf.W,H=pdf.H,M=28;
+  const COL={rouge:'#A01828',blanc:'#C89A10',rose:'#CC0050',champagne:'#7A5500',rhum:'#8A4A20'};
+  const mix=(h,t)=>{h=h.replace('#','');return '#'+[0,2,4].map(i=>Math.round(parseInt(h.substr(i,2),16)*(1-t)+255*t).toString(16).padStart(2,'0')).join('');};
+  const URG={haute:['Urgent','#E53935'],moyenne:['Bientôt','#F57C00'],basse:['Optimal','#388E3C']};
+  const dateStr=new Date().toLocaleDateString('fr-FR');
+  const caveName=c=>c.name+(c.lieu?' ('+c.lieu+')':'');
+  const wineName=w=>(w.nom||'(sans nom)')+(w.millesime?' '+w.millesime:'');
+
+  // Groupes source → cible, numérotation globale dans l'ordre de passage dans la cave source
+  const groups=[];
+  items.forEach(it=>{let g=groups.find(x=>x.src.id===it.src.id&&x.dst.id===it.dst.id);
+    if(!g){g={src:it.src,dst:it.dst,items:[]};groups.push(g);}g.items.push(it);});
+  const order=it=>{const pp=it.srcPos?parsePos(it.srcPos):null;return pp?((pp.ci*1000+pp.r)*1000+pp.c)*2+(1-it.srcDepth):1e12;};
+  let n=0;
+  groups.forEach(g=>{g.items.sort((a,b)=>order(a)-order(b));g.items.forEach(it=>{it.n=++n;});});
+
+  const header=(title,sub)=>{
+    pdf.text(M,40,title,19,{bold:true,color:'#7B1A1A'});
+    pdf.text(W-M,40,'CAVAVIN · '+dateStr,9,{align:'r',color:'#9A8070'});
+    if(sub)pdf.text(M,56,sub,9.5,{color:'#5A3E30'});
+    pdf.line(M,64,W-M,64,{stroke:'#DDD0C0',lw:1});
+  };
+  const badge=(cx,cy,num,r,fill)=>{pdf.circle(cx,cy,r,{fill:fill||'#18100A'});pdf.text(cx,cy+r*.36,String(num),r*1.05,{bold:true,color:'#FFFFFF',align:'c'});};
+
+  // ── Page(s) de synthèse ──
+  const X={cb:M,n:M+26,vin:M+44,prio:M+274,take:M+334,arrow:M+556,put:M+572};
+  const colW={vin:226,prio:56,take:214,put:214};
+  const thead=y=>{
+    [['N°',X.n-6],['VIN',X.vin],['PRIORITÉ',X.prio],['PRENDRE',X.take],['RANGER',X.put]].forEach(([t,x])=>pdf.text(x,y,t,7.5,{bold:true,color:'#9A8070'}));
+    pdf.line(M,y+5,W-M,y+5,{stroke:'#DDD0C0',lw:.8});
+  };
+  pdf.page();
+  header('Transferts de cave',`${n} bouteille${n>1?'s':''} à déplacer · état de la cave AVANT tout déplacement · cocher chaque ligne une fois la bouteille rangée`);
+  let y=84;thead(y);y+=12;
+  groups.forEach(g=>{
+    const rowH=30;
+    if(y+22+rowH>H-M-6){pdf.page();header('Transferts de cave (suite)','');y=84;thead(y);y+=12;}
+    pdf.rect(M,y,W-2*M,16,{fill:'#F2E6E6'});
+    pdf.text(M+8,y+11.2,pdf.fit(`${caveName(g.src)}   vers   ${caveName(g.dst)}`,W-2*M-100,9,true),9,{bold:true,color:'#7B1A1A'});
+    pdf.text(W-M-8,y+11.2,`${g.items.length} bouteille${g.items.length>1?'s':''}`,8,{align:'r',color:'#7B1A1A'});
+    y+=20;
+    g.items.forEach(it=>{
+      if(y+rowH>H-M-6){pdf.page();header('Transferts de cave (suite)','');y=84;thead(y);y+=12;}
+      pdf.rect(X.cb,y+3,11,11,{stroke:'#5A3E30',lw:1});
+      badge(X.n+8,y+9,it.n,8);
+      pdf.circle(X.vin+4,y+8,3.6,{fill:COL[it.wine.couleur]||'#888888'});
+      pdf.text(X.vin+12,y+11,pdf.fit(wineName(it.wine),colW.vin-14,10,true),10,{bold:true});
+      pdf.text(X.vin+12,y+22,pdf.fit(it.s.raisonMaturite||'',colW.vin-14,7.5),7.5,{color:'#9A8070'});
+      const u=URG[it.s.urgence]||URG.moyenne;
+      pdf.text(X.prio,y+11,u[0],9,{bold:true,color:u[1]});
+      pdf.text(X.take,y+11,pdf.fit(_tpLabel(it.src,it.srcPos,it.srcDepth),colW.take,9.5),9.5);
+      pdf.line(X.arrow,y+8,X.arrow+11,y+8,{stroke:'#9A8070',lw:1});
+      pdf.line(X.arrow+7,y+5,X.arrow+11,y+8,{stroke:'#9A8070',lw:1});pdf.line(X.arrow+7,y+11,X.arrow+11,y+8,{stroke:'#9A8070',lw:1});
+      pdf.text(X.put,y+11,pdf.fit(_tpLabel(it.dst,it.dstPos,it.dstDepth),colW.put,9.5),9.5);
+      pdf.line(M,y+rowH-2,W-M,y+rowH-2,{stroke:'#EEE6DA',lw:.6});
+      y+=rowH;
+    });
+    y+=6;
+  });
+  pdf.text(M,H-M+4,'Pages suivantes : le schéma des caves, avec le même numéro sur la bouteille à prendre et sur l’emplacement où la ranger.',8.5,{color:'#9A8070'});
+
+  // ── Dessin d'une cave ──
+  const drawCave=(cave,x,y,w,h,mode,marks,others)=>{
+    const isSrc=mode==='src',accent=isSrc?'#C62828':'#2E7D32';
+    pdf.rect(x,y,w,h,{fill:'#FBF8F4',stroke:'#DDD0C0',lw:1});
+    pdf.text(x+10,y+16,(isSrc?'PRENDRE DANS':'RANGER DANS'),8.5,{bold:true,color:accent});
+    pdf.text(x+10,y+29,pdf.fit(caveName(cave),w-20,11,true),11,{bold:true});
+    const lw=24,ax=x+10+lw,ay=y+46,aw=w-20-lw,ah=h-46-10;
+    const cls=cave.clayettes;
+    const colsOf=cl=>cave.vrac?VRAC_COLS:cl.cols;
+    const maxCols=Math.max(1,...cls.map(colsOf));
+    const lines=cls.reduce((s,cl)=>s+cl.rows*((cl.depth||1)===2?2:1),0);
+    const gap=cls.length>1?Math.min(8,Math.max(3,ah*.02)):0;
+    const step=Math.max(4,Math.min(19,aw/maxCols,(ah-gap*(cls.length-1))/Math.max(1,lines)));
+    const d=step*.8,r=d/2,lwd=Math.max(.9,d*.14);
+    const lookup={};
+    db.wines.filter(v=>v.caveId===cave.id&&v.position).forEach(v=>{lookup[v.position+'|'+(v.depth||0)]=v;});
+    if(step>=7)for(let c=0;c<maxCols;c++)pdf.text(ax+c*step+step/2,ay-4,String(c+1),Math.max(4.5,Math.min(7,step*.42)),{align:'c',color:'#9A8070'});
+    let yy=ay;
+    cls.forEach((cl,ci)=>{
+      const two=(cl.depth||1)===2,cols=colsOf(cl);
+      pdf.text(x+10,yy+(cl.rows*(two?2:1)*step)/2+3,'C'+(ci+1),Math.min(9,Math.max(6,step*.55)),{bold:true,color:'#5A3E30'});
+      for(let rr=0;rr<cl.rows;rr++){
+        (two?[1,0]:[0]).forEach((dv,li)=>{
+          const cy=yy+(rr*(two?2:1)+li)*step+step/2;
+          if(two&&step>=8)pdf.text(ax-3,cy+2,dv===1?'AR':'AV',4.5,{align:'r',color:'#9A8070'});
+          for(let c=0;c<cols;c++){
+            const key=mkPos(ci,rr,c)+'|'+dv,cx=ax+c*step+step/2;
+            const mk=marks[key],ot=others[key],wv=lookup[key];
+            if(mk){
+              const base=mk.couleur&&COL[mk.couleur]||'#888888';
+              if(isSrc){pdf.circle(cx,cy,r,{fill:base,stroke:'#E53935',lw:lwd*1.8});pdf.circle(cx,cy,r*.62,{fill:'#E53935'});}
+              else{pdf.circle(cx,cy,r,{fill:'#E8F5E9',stroke:'#2E7D32',lw:lwd*1.8});pdf.circle(cx,cy,r*.62,{fill:'#2E7D32'});}
+              pdf.text(cx,cy+r*.34,String(mk.n),Math.max(4,r*.95),{bold:true,color:'#FFFFFF',align:'c'});
+            }else if(ot){
+              pdf.circle(cx,cy,r,{fill:isSrc?'#FDECEA':'#EEF7EF',stroke:isSrc?'#E5A09E':'#9CC9A0',lw:lwd,dash:[2,1.5]});
+              pdf.text(cx,cy+r*.32,String(ot.n),Math.max(4,r*.8),{bold:true,color:isSrc?'#C98B88':'#6FA874',align:'c'});
+            }else if(wv){
+              pdf.circle(cx,cy,r-.5,{fill:mix(COL[wv.couleur]||'#888888',.68)});
+            }else{
+              pdf.circle(cx,cy,r-1,{stroke:'#CDBFAE',lw:.7,dash:[1.6,1.6]});
+            }
+          }
+        });
+      }
+      yy+=cl.rows*(two?2:1)*step+gap;
+    });
+  };
+
+  // ── Une page de schémas par couple de caves ──
+  groups.forEach(g=>{
+    pdf.page();
+    header(`${g.src.name}  vers  ${g.dst.name}`,`${g.items.length} bouteille${g.items.length>1?'s':''} : prendre à gauche les bouteilles numérotées, les ranger à droite sur le même numéro.`);
+    const rowH=16,tableH=20+g.items.length*rowH,legendH=16;
+    const top=74,bot=H-M-tableH-legendH-8;
+    const bw=(W-2*M-34)/2,bh=Math.max(120,bot-top);
+    const sm={},dm={},so={},dO={};
+    g.items.forEach(it=>{
+      if(it.srcPos)sm[it.srcPos+'|'+it.srcDepth]={n:it.n,couleur:it.wine.couleur};
+      dm[it.dstPos+'|'+it.dstDepth]={n:it.n,couleur:it.wine.couleur};
+    });
+    items.forEach(it=>{
+      if(it.src.id===g.src.id&&!(it.dst.id===g.dst.id)&&it.srcPos)so[it.srcPos+'|'+it.srcDepth]={n:it.n||'·'};
+      if(it.dst.id===g.dst.id&&!(it.src.id===g.src.id))dO[it.dstPos+'|'+it.dstDepth]={n:it.n||'·'};
+    });
+    drawCave(g.src,M,top,bw,bh,'src',sm,so);
+    drawCave(g.dst,M+bw+34,top,bw,bh,'dst',dm,dO);
+    const ay=top+bh/2;
+    pdf.line(M+bw+7,ay,M+bw+27,ay,{stroke:'#9A8070',lw:1.6});
+    pdf.line(M+bw+21,ay-5,M+bw+27,ay,{stroke:'#9A8070',lw:1.6});pdf.line(M+bw+21,ay+5,M+bw+27,ay,{stroke:'#9A8070',lw:1.6});
+    // légende
+    let ly=top+bh+12;
+    pdf.circle(M+5,ly-3,4,{fill:'#FFFFFF',stroke:'#E53935',lw:1.8});pdf.text(M+14,ly,'bouteille à prendre',8,{color:'#5A3E30'});
+    pdf.circle(M+112,ly-3,4,{fill:'#E8F5E9',stroke:'#2E7D32',lw:1.8});pdf.text(M+121,ly,'emplacement où la ranger',8,{color:'#5A3E30'});
+    pdf.circle(M+240,ly-3,4,{fill:mix('#A01828',.68)});pdf.text(M+249,ly,'autres bouteilles',8,{color:'#5A3E30'});
+    pdf.circle(M+330,ly-3,3.5,{stroke:'#CDBFAE',lw:.8,dash:[1.6,1.6]});pdf.text(M+339,ly,'emplacement vide',8,{color:'#5A3E30'});
+    pdf.circle(M+425,ly-3,3.8,{fill:'#FDECEA',stroke:'#E5A09E',lw:.8,dash:[2,1.5]});pdf.text(M+434,ly,'autre transfert (autre page)',8,{color:'#5A3E30'});
+    // tableau
+    let ty=ly+14;
+    [['',M],['N°',M+20],['VIN',M+44],['PRENDRE',M+330],['RANGER',M+560]].forEach(([t,x])=>pdf.text(x,ty,t,7.5,{bold:true,color:'#9A8070'}));
+    pdf.line(M,ty+4,W-M,ty+4,{stroke:'#DDD0C0',lw:.8});
+    ty+=6;
+    g.items.forEach(it=>{
+      pdf.rect(M,ty+3,9,9,{stroke:'#5A3E30',lw:.9});
+      badge(M+27,ty+8,it.n,6.6);
+      pdf.circle(M+48,ty+8,3.2,{fill:COL[it.wine.couleur]||'#888888'});
+      pdf.text(M+56,ty+11,pdf.fit(wineName(it.wine),268,9.5,true),9.5,{bold:true});
+      pdf.text(M+330,ty+11,pdf.fit(_tpLabel(it.src,it.srcPos,it.srcDepth),215,9),9);
+      pdf.text(M+560,ty+11,pdf.fit(_tpLabel(it.dst,it.dstPos,it.dstDepth),215,9),9);
+      ty+=rowH;
+    });
+  });
+
+  // Numéros de page
+  const total=pdf.count();
+  for(let i=0;i<total;i++){pdf.use(i);pdf.text(W-M,H-M+4,`Page ${i+1}/${total}`,8,{align:'r',color:'#9A8070'});}
+  return pdf.build();
+}
+
+async function downloadTransferPdf(){
+  try{
+    const bytes=buildTransferPdf();
+    if(!bytes){showToast('⚠️ Aucun transfert à exporter');return;}
+    const name='Transferts-cave-'+new Date().toISOString().slice(0,10)+'.pdf';
+    const blob=new Blob([bytes],{type:'application/pdf'});
+    // App installée sur l'écran d'accueil (iOS) : le téléchargement direct n'y est pas fiable → feuille de partage « Enregistrer dans Fichiers »
+    if(navigator.standalone&&navigator.canShare){
+      const file=new File([blob],name,{type:'application/pdf'});
+      if(navigator.canShare({files:[file]})){
+        try{await navigator.share({files:[file],title:name});return;}
+        catch(e){if(e&&e.name==='AbortError')return;}
+      }
+    }
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();
+    setTimeout(()=>{a.remove();URL.revokeObjectURL(url);},4000);
+    showToast('📄 PDF téléchargé');
+  }catch(e){console.error('downloadTransferPdf:',e);showToast('❌ Erreur PDF : '+(e.message||e));}
 }
 
 </script>
