@@ -8069,6 +8069,11 @@ function renderSupercave(){
 // TRANSFERT CAVE
 // ═══════════════════════════════════════════
 let transferTab='recommended';
+let transferRecoExcluded=new Set(); // vins décochés (exceptions) : ignorés par « Transférer tout » et par le PDF
+function toggleRecoExcluded(wineId){
+  if(transferRecoExcluded.has(wineId))transferRecoExcluded.delete(wineId);else transferRecoExcluded.add(wineId);
+  renderTransfer();
+}
 let transferRecoSuggestions=null; // null=pas encore chargé, []=vide, [{...}]=résultats
 let transferManualSrcId=null;    // cave source sélectionnée
 let transferManualWineIds=[];    // vins sélectionnés (multi-sélection)
@@ -8207,7 +8212,8 @@ function buildTransferRecoHtml(){
       <button onclick="transferRecoSuggestions=null;_transferForcedPos={};renderTransfer()" style="background:var(--paper2);color:var(--ink2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;">🔄 Réanalyser</button>
     </div>
   </div>
-  ${transferRecoSuggestions.length>1?`<div style="display:flex;justify-content:flex-end;margin:-4px 0 12px;"><button onclick="executeAllTransfers()" style="background:transparent;color:var(--rouge-m);border:1px solid var(--rouge-m);border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;">Transférer tout (${transferRecoSuggestions.length})</button></div>`:''}`;
+  ${(()=>{const nIn=transferRecoSuggestions.filter(x=>!transferRecoExcluded.has(x.wineId)).length,nTot=transferRecoSuggestions.length;
+    return nTot>1?`<div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;margin:-4px 0 12px;">${nIn<nTot?`<span style="font-size:11px;color:var(--ink3);">${nTot-nIn} exception${nTot-nIn>1?'s':''} décochée${nTot-nIn>1?'s':''}</span>`:''}<button ${nIn?'':'disabled'} onclick="executeAllTransfers()" style="background:transparent;color:var(--rouge-m);border:1px solid var(--rouge-m);border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;${nIn?'':'opacity:.4;'}">Transférer tout (${nIn})</button></div>`:'';})()}`;
   const _plan=_transferPlan();
   transferRecoSuggestions.forEach((s,idx)=>{
     const wine=db.wines.find(w=>w.id===s.wineId);
@@ -8216,13 +8222,15 @@ function buildTransferRecoHtml(){
     const dstCave=getCave(s.targetCaveId);
     if(!srcCave||!dstCave)return;
     const urgColor=s.urgence==='haute'?'#E53935':s.urgence==='moyenne'?'#F57C00':'#388E3C';
-    h+=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px;">
+    const _inc=!transferRecoExcluded.has(wine.id);
+    h+=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px;${_inc?'':'opacity:.6;'}">
       <div style="display:flex;align-items:flex-start;gap:10px;margin-bottom:10px;">
         <div style="background:${urgColor};color:#fff;border-radius:8px;padding:3px 8px;font-size:11px;font-weight:700;white-space:nowrap;">${s.urgence==='haute'?'🔴 Urgent':s.urgence==='moyenne'?'🟡 Bientôt':'🟢 Optimal'}</div>
         <div>
           <div style="display:flex;align-items:center;gap:6px;"><span style="flex-shrink:0;">${couleurPastille(wine.couleur)}</span><span style="font-weight:600;font-size:14px;color:var(--ink);">${wine.nom}${wine.millesime?' '+wine.millesime:''}</span></div>
           <div style="font-size:12px;color:var(--ink2);margin-top:2px;">${s.raisonMaturite}</div>
         </div>
+        ${transferRecoSuggestions.length>1?`<button onclick="toggleRecoExcluded(${wine.id})" title="${_inc?'Décocher : ne pas inclure dans « Transférer tout » ni dans le PDF':'Recocher'}" style="margin-left:auto;flex-shrink:0;display:flex;align-items:center;gap:5px;background:${_inc?'transparent':'var(--paper2)'};border:1px solid var(--border);border-radius:8px;padding:4px 9px;font-size:11px;font-weight:600;color:${_inc?'var(--rouge-m)':'var(--ink3)'};cursor:pointer;"><span style="width:13px;height:13px;border-radius:3px;border:1.5px solid ${_inc?'var(--rouge-m)':'var(--ink4)'};background:${_inc?'var(--rouge-m)':'transparent'};color:#fff;font-size:9px;line-height:11px;text-align:center;display:inline-block;">${_inc?'✓':''}</span>${_inc?'Inclus':'Exclu'}</button>`:''}
       </div>
       <div style="display:flex;gap:12px;margin-bottom:6px;font-size:10px;color:var(--ink3);align-items:center;flex-wrap:wrap;">
         <span style="display:flex;align-items:center;gap:4px;">${_dot(9,'src')} À transférer</span>
@@ -8249,6 +8257,7 @@ function buildTransferRecoHtml(){
 }
 
 async function doTransferReco(){
+  transferRecoExcluded=new Set();
   const el=document.getElementById('transfer-content');
   if(el){
     el.innerHTML=`<div style="padding:40px;text-align:center;color:var(--ink2);">
@@ -8774,7 +8783,7 @@ function _transferPlan(){
   const items=[];
   sugs.forEach((s,idx)=>{
     const wine=db.wines.find(w=>w.id===s.wineId);
-    if(!wine)return;
+    if(!wine||transferRecoExcluded.has(wine.id))return;
     const src=getCave(wine.caveId),dst=getCave(s.targetCaveId);
     if(!src||!dst)return;
     const raw=String(_transferForcedPos['reco_'+idx]||s.targetPos||'');
@@ -9016,8 +9025,8 @@ function buildTransferPdf(itemsIn){
 // Transfère d'un coup toutes les bouteilles recommandées, aux emplacements affichés (et prévus dans le PDF)
 function executeAllTransfers(){
   const plan=_transferPlan();
-  if(!plan.length){showToast('⚠️ Aucun transfert à effectuer');return;}
-  if(!confirm(`Transférer les ${plan.length} bouteille${plan.length>1?'s':''} recommandée${plan.length>1?'s':''} ?\n\nLes schémas changeront après le transfert : télécharge le PDF avant si tu en as besoin.`))return;
+  if(!plan.length){showToast('⚠️ Aucun transfert coché');return;}
+  if(!confirm(`Transférer les ${plan.length} bouteille${plan.length>1?'s':''} cochée${plan.length>1?'s':''} ?${transferRecoExcluded.size?`\n(${transferRecoExcluded.size} exception${transferRecoExcluded.size>1?'s':''} décochée${transferRecoExcluded.size>1?'s':''} ne seront pas déplacée${transferRecoExcluded.size>1?'s':''}.)`:''}\n\nLes schémas changeront après le transfert : télécharge le PDF avant si tu en as besoin.`))return;
   const done=new Set();let skipped=0;
   plan.forEach(it=>{
     const wine=db.wines.find(w=>w.id===it.wine.id);
