@@ -8122,10 +8122,13 @@ function renderTransfer(){
 
 
 /* ─── Rééquilibrage Bignon / Marennes ───
-   Objectif : avoir, dans chacune des 2 maisons, un mix équivalent de bons vins à boire dans l'année.
-   Vin « bon » = prix > seuil € OU âge > seuil ans ; « à boire dans l'année » = début d'apogée, apogée ou déclin (apogée connue).
-   On propose de déplacer des bouteilles de la cave la mieux fournie vers l'autre, en variant couleurs et cuvées. */
-let rebalState={prix:25,age:3,list:null,summary:null,done:new Set(),err:''};
+   Objectif : quelle que soit la maison où l'on se trouve, et ceci chaque année, avoir le choix de bons vins (par couleur).
+   - « bon vin » : prix > seuil € OU âge > seuil ans (âge calculé à l'année de dégustation)
+   - fenêtre de dégustation : apogeeDebut → apogeeFin ; un vin déjà en déclin compte pour l'année en cours
+   - horizon : N années à partir de l'année courante
+   - coût = somme, pour chaque année × couleur, de l'écart |Bignon − Marennes| du nombre de bons vins à boire
+   - recherche gloutonne : déplacements simples (si la cave cible a de la place) ou échanges 1 contre 1 (cave cible pleine) */
+let rebalState={prix:25,age:3,horizon:5,list:null,summary:null,done:new Set(),err:''};
 function _rebalNorm(t){return String(t||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');}
 function _rebalCaves(){
   const vc=db.caves.filter(c=>c.type==='vieillissement'&&!c.vrac);
@@ -8135,39 +8138,78 @@ function computeRebalance(){
   rebalState.err='';rebalState.list=[];rebalState.summary=null;rebalState.done=new Set();
   const {B,M}=_rebalCaves();
   if(!B||!M){rebalState.err='Caves de vieillissement « Bignon » et « Marennes » introuvables.';return;}
-  const year=new Date().getFullYear();
+  const Y0=new Date().getFullYear();
+  const N=Math.max(1,Math.min(15,+rebalState.horizon||5));
   const prixMin=+rebalState.prix||0,ageMin=+rebalState.age||0;
+  const years=[];for(let i=0;i<N;i++)years.push(Y0+i);
+  // Vins éligibles : bons, à boire dans l'horizon
   let noData=0;
-  const elig=w=>{
-    if(w.couleur==='rhum')return false;
-    const st=maturiteStatus(w);
-    if(!st){noData++;return false;}
-    if(st==='maturation')return false;                       // pas encore à boire cette année
-    const age=w.millesime?year-w.millesime:0;
-    return (Number(w.prix)||0)>prixMin||age>ageMin;
+  const items=[];       // {w, yrs:[...], col}
+  [B,M].forEach(cave=>winesOfCave(cave.id).forEach(w=>{
+    if(w.couleur==='rhum')return;
+    if(!w.apogeeDebut||!w.apogeeFin){noData++;return;}
+    let yrs=years.filter(y=>y>=w.apogeeDebut&&y<=w.apogeeFin);
+    if(w.apogeeFin<Y0)yrs=[Y0];                    // déclin : à boire sans attendre
+    if(!yrs.length)return;
+    const age=w.millesime?yrs[0]-w.millesime:0;
+    if(!((Number(w.prix)||0)>prixMin||age>ageMin))return;
+    items.push({w,yrs,col:w.couleur,loc:cave.id});
+  }));
+  const colors=['rouge','blanc','rose','champagne'].filter(c=>items.some(it=>it.col===c));
+  // Comptages cnt[y][col] = {b,m}
+  const mk=()=>{const t={};years.forEach(y=>{t[y]={};colors.forEach(c=>t[y][c]={b:0,m:0});});return t;};
+  const cnt=mk();
+  const add=(it,loc,sign)=>it.yrs.forEach(y=>{cnt[y][it.col][loc===B.id?'b':'m']+=sign;});
+  items.forEach(it=>add(it,it.loc,1));
+  const snap=()=>JSON.parse(JSON.stringify(cnt));
+  const before=snap();
+  const costCell=c=>Math.abs(c.b-c.m);
+  // Delta de coût pour un ensemble de changements [{it,to}]
+  const delta=ch=>{
+    const touched=new Map();
+    ch.forEach(({it,to})=>it.yrs.forEach(y=>{
+      const k=y+'|'+it.col;if(!touched.has(k))touched.set(k,{y,c:it.col,b:0,m:0});
+      const t=touched.get(k);
+      if(it.loc===B.id)t.b-=1;else t.m-=1;
+      if(to===B.id)t.b+=1;else t.m+=1;
+    }));
+    let d=0;touched.forEach(t=>{const c=cnt[t.y][t.c];d+=Math.abs((c.b+t.b)-(c.m+t.m))-costCell(c);});
+    return d;
   };
-  const pools={[B.id]:winesOfCave(B.id).filter(elig),[M.id]:winesOfCave(M.id).filter(elig)};
-  const before={[B.id]:pools[B.id].length,[M.id]:pools[M.id].length};
-  const cuv=w=>_rebalNorm(w.nom)+'|'+(w.millesime||'');
-  const cnt=(arr,fn)=>arr.reduce((n,x)=>n+(fn(x)?1:0),0);
-  const moved=[];
-  for(let guard=0;guard<500;guard++){
-    const richId=pools[B.id].length>=pools[M.id].length?B.id:M.id,poorId=richId===B.id?M.id:B.id;
-    const rich=pools[richId],poor=pools[poorId];
-    if(rich.length-poor.length<2)break;
-    let best=null,bs=-1e9;
-    rich.forEach(w=>{
-      const sc=(cnt(rich,x=>x.couleur===w.couleur)-cnt(poor,x=>x.couleur===w.couleur))*100
-              +(cnt(rich,x=>cuv(x)===cuv(w))-cnt(poor,x=>cuv(x)===cuv(w)))*10
-              +Math.min(9,(Number(w.prix)||0)/20);
-      if(sc>bs){bs=sc;best=w;}
+  const apply=ch=>ch.forEach(({it,to})=>{add(it,it.loc,-1);it.loc=to;add(it,to,1);});
+  // Capacités
+  const capB=caveTotal(B),capM=caveTotal(M);
+  const free={[B.id]:capB-winesOfCave(B.id).length,[M.id]:capM-winesOfCave(M.id).length};
+  const occBefore={[B.id]:winesOfCave(B.id).length,[M.id]:winesOfCave(M.id).length};
+  const moved=new Set();const plan=[];
+  for(let step=0;step<40;step++){
+    let best=null,bestScore=0;
+    const cand=items.filter(it=>!moved.has(it.w.id));
+    // déplacements simples
+    cand.forEach(it=>{
+      const to=it.loc===B.id?M.id:B.id;
+      if(free[to]<=0)return;
+      const d=delta([{it,to}]);
+      if(d<=-1&&d<bestScore){bestScore=d;best=[{it,to}];}
     });
+    // échanges 1 contre 1 (exigent une amélioration d'au moins 1 par bouteille)
+    const cb=cand.filter(it=>it.loc===B.id),cm=cand.filter(it=>it.loc===M.id);
+    cb.forEach(a=>cm.forEach(m=>{
+      const d=delta([{it:a,to:M.id},{it:m,to:B.id}]);
+      if(d<=-2&&d/2<bestScore-1e-9){bestScore=d/2;best=[{it:a,to:M.id},{it:m,to:B.id}];}
+    }));
     if(!best)break;
-    pools[richId]=rich.filter(x=>x!==best);pools[poorId]=poor.concat([best]);
-    moved.push({wineId:best.id,from:richId,to:poorId});
+    best.forEach(({it,to})=>{free[it.loc]+=1;free[to]-=1;});
+    const grp=best.length>1?(plan.length+1):0;
+    best.forEach(({it,to})=>plan.push({wineId:it.w.id,from:it.loc,to,swap:grp,yrs:it.yrs,col:it.col}));
+    apply(best);best.forEach(({it})=>moved.add(it.w.id));
   }
-  rebalState.list=moved;
-  rebalState.summary={B:B.id,M:M.id,bName:B.name,mName:M.name,before,after:{[B.id]:pools[B.id].length,[M.id]:pools[M.id].length},noData,prixMin,ageMin};
+  const after=snap();
+  rebalState.list=plan;
+  rebalState.summary={B:B.id,M:M.id,bName:B.name,mName:M.name,years,colors,before,after,noData,N,prixMin,ageMin,
+    occBefore,occAfter:{[B.id]:capB-free[B.id],[M.id]:capM-free[M.id]},capB,capM,
+    costBefore:years.reduce((s,y)=>s+colors.reduce((t,c)=>t+costCell(before[y][c]),0),0),
+    costAfter:years.reduce((s,y)=>s+colors.reduce((t,c)=>t+costCell(after[y][c]),0),0)};
 }
 function setRebalParam(k,v){rebalState[k]=Math.max(0,+v||0);computeRebalance();renderTransfer();}
 function rebalToVrac(wineId){
@@ -8183,27 +8225,38 @@ function buildTransferBalanceHtml(){
   const inp=(k,label,unit)=>`<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);">${label}<input type="number" min="0" value="${st[k]}" onchange="setRebalParam('${k}',this.value)" style="width:58px;padding:5px 6px;border:1px solid var(--border);border-radius:8px;font-size:13px;background:var(--paper);color:var(--ink);">${unit}</label>`;
   let h=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px;">
     <div style="font-weight:600;font-size:15px;color:var(--ink);margin-bottom:4px;">⚖️ Rééquilibrage Bignon / Marennes</div>
-    <div style="font-size:12px;color:var(--ink2);margin-bottom:10px;">Vins à boire dans l'année (début d'apogée, apogée ou déclin) et « bons » : prix supérieur au seuil <b>ou</b> âge supérieur au seuil. Objectif : un mix équivalent dans les deux maisons.</div>
-    <div style="display:flex;gap:14px;flex-wrap:wrap;">${inp('prix','Prix >','€')}${inp('age','Âge >','ans')}</div>
+    <div style="font-size:12px;color:var(--ink2);margin-bottom:10px;">Objectif : chaque année, par couleur, avoir un choix équivalent de bons vins à boire dans les deux maisons (fenêtres d'apogée), en tenant compte de la place disponible. « Bon vin » = prix supérieur au seuil <b>ou</b> âge supérieur au seuil.</div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;">${inp('prix','Prix >','€')}${inp('age','Âge >','ans')}${inp('horizon','Horizon','ans')}</div>
   </div>`;
   if(st.err)return h+`<div style="padding:24px;text-align:center;color:var(--ink2);font-size:13px;">${st.err}</div>`;
-  const cell=(n,after,name)=>`<div style="flex:1;text-align:center;"><div style="font-size:11px;color:var(--ink3);">${name}</div><div style="font-size:18px;font-weight:700;color:var(--ink);">${n} <span style="color:var(--ink3);font-weight:400;">→</span> <span style="color:var(--rouge-m);">${after}</span></div></div>`;
-  h+=`<div style="display:flex;gap:8px;background:var(--paper2);border-radius:12px;padding:10px;margin-bottom:6px;">${cell(sm.before[sm.B],sm.after[sm.B],sm.bName)}${cell(sm.before[sm.M],sm.after[sm.M],sm.mName)}</div>
-  <div style="font-size:11px;color:var(--ink3);margin:0 2px 12px;">Bons vins à boire dans l'année, avant → après les ${st.list.length} transfert${st.list.length>1?'s':''} proposé${st.list.length>1?'s':''}.${sm.noData?` ${sm.noData} vin${sm.noData>1?'s':''} sans données d'apogée ignoré${sm.noData>1?'s':''}.`:''}</div>`;
-  if(!st.list.length)return h+`<div style="padding:24px;text-align:center;color:var(--ink2);font-size:13px;">✅ Les deux caves sont déjà équilibrées avec ces critères.</div>`;
-  const year=new Date().getFullYear();const mc={};
-  const STL={declin:'🍂 Déclin',apogee:'🌟 Apogée',debut_apogee:'🟡 Début apogée'};
-  st.list.forEach(it=>{
+  const COL={rouge:'🔴',blanc:'🟡',rose:'🩷',champagne:'🥂'};
+  // Capacités
+  const capCell=(n0,n1,cap,name)=>`<div style="flex:1;text-align:center;"><div style="font-size:11px;color:var(--ink3);">${name}</div><div style="font-size:15px;font-weight:700;color:var(--ink);">${n0}<span style="color:var(--ink3);font-weight:400;"> → </span><span style="color:var(--rouge-m);">${n1}</span><span style="font-size:11px;color:var(--ink3);font-weight:400;"> / ${cap}</span></div></div>`;
+  h+=`<div style="display:flex;gap:8px;background:var(--paper2);border-radius:12px;padding:10px;margin-bottom:10px;">${capCell(sm.occBefore[sm.B],sm.occAfter[sm.B],sm.capB,sm.bName)}${capCell(sm.occBefore[sm.M],sm.occAfter[sm.M],sm.capM,sm.mName)}</div>`;
+  // Matrice année × couleur : « Bignon·Marennes » avant → après
+  const imb=(c)=>{const d=Math.abs(c.b-c.m);return d>=3?'#E53935':d===2?'#F57C00':'#388E3C';};
+  h+=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:10px 10px 6px;margin-bottom:12px;overflow-x:auto;">
+    <div style="font-size:11px;color:var(--ink3);margin-bottom:6px;">Bons vins à boire, par année · <b>Bignon · Marennes</b> (avant → après)</div>
+    <table style="width:100%;border-collapse:collapse;font-size:12px;"><tr><th style="text-align:left;font-weight:600;color:var(--ink3);padding:3px 4px;"></th>${sm.colors.map(c=>`<th style="font-weight:600;padding:3px 4px;">${COL[c]||c}</th>`).join('')}</tr>
+    ${sm.years.map(y=>`<tr style="border-top:1px solid var(--border);"><td style="padding:5px 4px;font-weight:600;color:var(--ink);">${y}</td>${sm.colors.map(c=>{const b=sm.before[y][c],a=sm.after[y][c];return `<td style="text-align:center;padding:5px 4px;white-space:nowrap;"><span style="color:var(--ink3);">${b.b}·${b.m}</span> → <b style="color:${imb(a)};">${a.b}·${a.m}</b></td>`;}).join('')}</tr>`).join('')}
+    </table>
+    <div style="font-size:10px;color:var(--ink3);margin:6px 2px 2px;">Écart cumulé : ${sm.costBefore} → <b>${sm.costAfter}</b>${sm.noData?` · ${sm.noData} vin${sm.noData>1?'s':''} sans données d'apogée ignoré${sm.noData>1?'s':''}`:''}</div>
+  </div>`;
+  if(!st.list.length)return h+`<div style="padding:20px;text-align:center;color:var(--ink2);font-size:13px;">✅ Aucun transfert n'améliore l'équilibre avec ces critères et la place disponible.</div>`;
+  h+=`<div style="font-weight:600;font-size:14px;color:var(--ink);margin:4px 2px 8px;">${st.list.length} bouteille${st.list.length>1?'s':''} à déplacer</div>`;
+  const mc={};
+  st.list.forEach((it,i)=>{
     const w=db.wines.find(x=>x.id===it.wineId);if(!w)return;
     const fc=getCave(it.from),tc=getCave(it.to);if(!fc||!tc)return;
-    const done=st.done.has(w.id);const stt=maturiteStatus(w);const age=w.millesime?year-w.millesime:null;
+    const done=st.done.has(w.id);
     const inVrac=getCave(w.caveId)&&getCave(w.caveId).vrac;
+    const yr=it.yrs.length>1?it.yrs[0]+'–'+it.yrs[it.yrs.length-1]:it.yrs[0];
     h+=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:8px;display:flex;align-items:center;gap:10px;${done?'opacity:.5;':''}">
       <span style="flex-shrink:0;">${couleurPastille(w.couleur)}</span>
       <div style="flex:1;min-width:0;">
         <div style="font-weight:600;font-size:14px;color:var(--ink);${done?'text-decoration:line-through;':''}">${w.nom}${w.millesime?' '+w.millesime:''}</div>
-        <div style="font-size:11px;color:var(--ink2);margin-top:2px;">${[w.prix?(w.prixIA?'~':'')+w.prix+' €':null,age!==null?age+' ans':null,STL[stt]].filter(Boolean).join(' · ')}</div>
-        <div style="font-size:12px;color:var(--rouge-m);font-weight:600;margin-top:3px;">${fc.name} → ${tc.name}</div>
+        <div style="font-size:11px;color:var(--ink2);margin-top:2px;">${[w.prix?(w.prixIA?'~':'')+w.prix+' €':null,'à boire '+yr].filter(Boolean).join(' · ')}</div>
+        <div style="font-size:12px;color:var(--rouge-m);font-weight:600;margin-top:3px;">${fc.name} → ${tc.name}${it.swap?' <span style="font-weight:500;color:var(--ink3);">(échange, cave pleine)</span>':''}</div>
         <div style="font-size:10px;color:var(--ink3);">${w.position?'Emplacement actuel : '+w.position+(((fc.clayettes[parsePos(w.position)?.ci]||{}).depth===2)?(w.depth===1?' AR':' AV'):''):''}</div>
       </div>
       ${_invMiniSchema(w,mc)}
