@@ -1412,6 +1412,7 @@ function _scSearch(){
         <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span style="font-weight:600;font-size:14px;">${_esc(w.nom||'(sans nom)')}${w.millesime?' '+w.millesime:''}</span>${badge}</span>
         <span style="font-size:11px;color:var(--ink3);display:block;margin-top:3px;">${_esc(sub)||'—'}</span>
       </span>
+      ${vracBtn(w,true)}
       <span style="color:var(--ink3);flex-shrink:0;">›</span>
     </div>`;
   }).join('');
@@ -3840,6 +3841,7 @@ function renderAccList(){
     <div class="wc-dot ${w.couleur}"></div>
     <div class="wc-info"><div class="wc-name">${w.nom}</div><div class="wc-meta">${[w.millesime,w.region].filter(Boolean).join(' · ')}</div></div>
     ${w.prix?`<div style="font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;flex-shrink:0;">${w.prixIA?'~':''}${w.prix} €</div>`:''}
+    ${vracBtn(w,true)}
   </div>`).join('');
 }
 
@@ -3879,6 +3881,7 @@ Retourne UNIQUEMENT un JSON valide (sans markdown) :
       <div style="font-size:10px;font-weight:600;color:var(--ink2);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">6 Accords recommandés</div>
       ${(info.accords||[]).map(a=>`<div style="display:flex;gap:8px;margin-bottom:8px;"><div>${a.emoji||'🍽️'}</div><div><div style="font-size:13px;font-weight:500">${a.plat}</div><div style="font-size:11px;color:var(--ink2)">${a.detail}</div></div></div>`).join('')}
       <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--paper3);">${buildMiniCaveSchema(w,8)}</div>
+      ${(()=>{const c=getCave(w.caveId);return c&&c.vrac?'':`<button onclick="transferToVrac(${w.id})" style="width:100%;margin-top:10px;background:var(--paper2);border:1px solid var(--border);border-radius:10px;padding:9px 12px;font-size:13px;color:var(--ink2);cursor:pointer;font-weight:600;">📦 Transférer en Cave Vrac</button>`;})()}
       <button onclick="closeAccPanel();openJournalForWine(${w.id})" style="width:100%;margin-top:12px;background:linear-gradient(135deg,#8B1A2E,#C23052);border:none;border-radius:10px;padding:10px 12px;font-size:13px;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;font-family:'Outfit',sans-serif;font-weight:600;">📔 Déguster</button>
     `;
   }catch(e){card.innerHTML='<div style="font-size:13px;color:var(--ink2)">Erreur. Réessayez.</div>';}
@@ -6192,6 +6195,13 @@ function _invMiniSchema(w,cache){
 }
 
 // Envoie une bouteille de l'inventaire en Cave Vrac (placement automatique)
+// Bouton « Cave Vrac » réutilisable (vide si le vin est déjà en Vrac). compact=true → icône seule
+function vracBtn(w,compact){
+  const c=getCave(w.caveId);
+  if(!w||(c&&c.vrac))return '';
+  return `<button title="Transférer en Cave Vrac" onclick="event.stopPropagation();transferToVrac(${w.id})" style="pointer-events:auto;flex-shrink:0;font-size:${compact?'12':'10'}px;line-height:1;background:transparent;border:1px solid var(--border);border-radius:99px;padding:${compact?'4px 7px':'4px 8px'};color:var(--ink3);font-weight:600;cursor:pointer;">${compact?'📦':'📦 Vrac'}</button>`;
+}
+
 function transferToVrac(wineId){
   const wine=db.wines.find(w=>w.id===wineId);
   if(!wine){showToast('⚠️ Vin introuvable');return;}
@@ -6207,9 +6217,15 @@ function transferToVrac(wineId){
   wine.depth=0;
   dbSave();
   showToast(`📦 « ${wine.nom||'Vin'} » transféré en Cave Vrac`);
-  renderInv();
+  // Rafraîchit la vue courante (quelle qu'elle soit) et ferme fiche / panneau accords
+  try{closeOv('ov-detail');}catch(_){}
+  try{closeAccPanel();}catch(_){}
   if(typeof updateSidebarCaves==='function')updateSidebarCaves();
-  if(currentPage==='cave')renderCavePage();
+  if(currentPage==='inv')renderInv();
+  else if(currentPage==='cave')renderCavePage();
+  else if(currentPage==='supercave')renderSupercave();
+  else if(currentPage==='transfer')renderTransfer();
+  else if(currentPage==='accord')renderAccList();
 }
 
 function exportXLS(){
@@ -6353,7 +6369,9 @@ function showDetail(id,fromChat=false){
         <button class="btn btn-primary" style="flex:1;pointer-events:auto;" onclick="closeOv('ov-detail');openJournalForWine(${w.id})">📔 Déguster</button>
         <button class="btn btn-secondary" style="flex:1;pointer-events:auto;" onclick="closeOv('ov-detail');editWine(${w.id})">✏️ Modifier</button>
         <button class="btn btn-secondary" style="width:44px;height:44px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:10px;color:var(--rouge-m);flex-shrink:0;pointer-events:auto;" onclick="removeWine(${w.id})">🗑️</button>
+        ${(()=>{const c=getCave(w.caveId);return c&&c.vrac?'':`<button class="btn btn-secondary" title="Transférer en Cave Vrac" style="width:44px;height:44px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:10px;flex-shrink:0;pointer-events:auto;font-size:18px;" onclick="transferToVrac(${w.id})">📦</button>`;})()}
       </div>
+
       ${!isRhumDetail?`<button onclick="closeOv('ov-detail');getAccords(${w.id})" style="width:100%;pointer-events:auto;display:flex;align-items:center;justify-content:center;gap:8px;border:none;border-radius:12px;padding:12px 16px;cursor:pointer;background:linear-gradient(135deg,#5C1A2E,#8B1A2E);color:#fff;font-family:'Outfit',sans-serif;font-size:13px;font-weight:600;letter-spacing:.3px;box-shadow:0 3px 12px rgba(92,26,46,.35);transition:opacity .15s;" onmousedown="this.style.opacity='.82'" onmouseup="this.style.opacity='1'">
         <span style="font-size:16px;">🍽️</span>
         <span>Accords Mets &amp; Vins</span>
@@ -7815,6 +7833,7 @@ function renderSupercave(){
                 <div style="font-size:10px;color:var(--ink3);">${cave?.name||'—'}</div>
               </div>
               <span style="font-size:10px;font-weight:700;color:#9C27B0;background:#9C27B011;padding:2px 7px;border-radius:6px;flex-shrink:0;">année ?</span>
+              ${vracBtn(w,true)}
             </div>`;
           }).join('')}
           ${sansMillesime.length>6?`<div style="font-size:10px;color:var(--ink3);text-align:center;padding:4px;">et ${sansMillesime.length-6} de plus…</div>`:''}
@@ -7845,6 +7864,7 @@ function renderSupercave(){
               <div style="font-size:10px;color:var(--ink3);">${[w.millesime,w.region,w.appellation].filter(Boolean).join(' · ')||'—'}</div>
             </div>
             <div style="font-size:10px;color:var(--ink4);flex-shrink:0;">✏️</div>
+            ${vracBtn(w,true)}
           </div>`;
         }).join('')}
       </div>
@@ -7994,6 +8014,7 @@ function renderSupercave(){
             <div style="font-size:13px;font-weight:700;color:var(--ink);">${w.prix.toLocaleString('fr-FR')} €</div>
             ${cfg?`<span style="font-size:9px;font-weight:700;padding:1px 5px;border-radius:6px;background:${cfg.color}22;color:${cfg.color};">${cfg.label}</span>`:''}
           </div>
+          ${vracBtn(w,true)}
         </div>`;
       }).join('')}
     </div>`;
@@ -8093,9 +8114,103 @@ function renderTransfer(){
   let html=`<div style="display:flex;gap:8px;margin-bottom:20px;">
     <button onclick="transferTab='recommended';renderTransfer()" style="${tabBtnStyle(transferTab==='recommended')}">✨ Recommandé IA</button>
     <button onclick="transferTab='manual';renderTransfer()" style="${tabBtnStyle(transferTab==='manual')}">🖐 Manuel</button>
+    <button onclick="transferTab='balance';rebalState.list=null;renderTransfer()" style="${tabBtnStyle(transferTab==='balance')}">⚖️ Équilibrage</button>
   </div>`;
-  html+=transferTab==='recommended'?buildTransferRecoHtml():buildTransferManualHtml();
+  html+=transferTab==='recommended'?buildTransferRecoHtml():transferTab==='balance'?buildTransferBalanceHtml():buildTransferManualHtml();
   el.innerHTML=html;
+}
+
+
+/* ─── Rééquilibrage Bignon / Marennes ───
+   Objectif : avoir, dans chacune des 2 maisons, un mix équivalent de bons vins à boire dans l'année.
+   Vin « bon » = prix > seuil € OU âge > seuil ans ; « à boire dans l'année » = début d'apogée, apogée ou déclin (apogée connue).
+   On propose de déplacer des bouteilles de la cave la mieux fournie vers l'autre, en variant couleurs et cuvées. */
+let rebalState={prix:25,age:3,list:null,summary:null,done:new Set(),err:''};
+function _rebalNorm(t){return String(t||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');}
+function _rebalCaves(){
+  const vc=db.caves.filter(c=>c.type==='vieillissement'&&!c.vrac);
+  return {B:vc.find(c=>_rebalNorm(c.name).includes('bignon')),M:vc.find(c=>_rebalNorm(c.name).includes('marennes'))};
+}
+function computeRebalance(){
+  rebalState.err='';rebalState.list=[];rebalState.summary=null;rebalState.done=new Set();
+  const {B,M}=_rebalCaves();
+  if(!B||!M){rebalState.err='Caves de vieillissement « Bignon » et « Marennes » introuvables.';return;}
+  const year=new Date().getFullYear();
+  const prixMin=+rebalState.prix||0,ageMin=+rebalState.age||0;
+  let noData=0;
+  const elig=w=>{
+    if(w.couleur==='rhum')return false;
+    const st=maturiteStatus(w);
+    if(!st){noData++;return false;}
+    if(st==='maturation')return false;                       // pas encore à boire cette année
+    const age=w.millesime?year-w.millesime:0;
+    return (Number(w.prix)||0)>prixMin||age>ageMin;
+  };
+  const pools={[B.id]:winesOfCave(B.id).filter(elig),[M.id]:winesOfCave(M.id).filter(elig)};
+  const before={[B.id]:pools[B.id].length,[M.id]:pools[M.id].length};
+  const cuv=w=>_rebalNorm(w.nom)+'|'+(w.millesime||'');
+  const cnt=(arr,fn)=>arr.reduce((n,x)=>n+(fn(x)?1:0),0);
+  const moved=[];
+  for(let guard=0;guard<500;guard++){
+    const richId=pools[B.id].length>=pools[M.id].length?B.id:M.id,poorId=richId===B.id?M.id:B.id;
+    const rich=pools[richId],poor=pools[poorId];
+    if(rich.length-poor.length<2)break;
+    let best=null,bs=-1e9;
+    rich.forEach(w=>{
+      const sc=(cnt(rich,x=>x.couleur===w.couleur)-cnt(poor,x=>x.couleur===w.couleur))*100
+              +(cnt(rich,x=>cuv(x)===cuv(w))-cnt(poor,x=>cuv(x)===cuv(w)))*10
+              +Math.min(9,(Number(w.prix)||0)/20);
+      if(sc>bs){bs=sc;best=w;}
+    });
+    if(!best)break;
+    pools[richId]=rich.filter(x=>x!==best);pools[poorId]=poor.concat([best]);
+    moved.push({wineId:best.id,from:richId,to:poorId});
+  }
+  rebalState.list=moved;
+  rebalState.summary={B:B.id,M:M.id,bName:B.name,mName:M.name,before,after:{[B.id]:pools[B.id].length,[M.id]:pools[M.id].length},noData,prixMin,ageMin};
+}
+function setRebalParam(k,v){rebalState[k]=Math.max(0,+v||0);computeRebalance();renderTransfer();}
+function rebalToVrac(wineId){
+  const w=db.wines.find(x=>x.id===wineId);if(!w)return;
+  const before=w.caveId;
+  transferToVrac(wineId);
+  if(w.caveId!==before)rebalState.done.add(wineId);
+  renderTransfer();
+}
+function buildTransferBalanceHtml(){
+  if(rebalState.list===null)computeRebalance();
+  const st=rebalState,sm=st.summary;
+  const inp=(k,label,unit)=>`<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);">${label}<input type="number" min="0" value="${st[k]}" onchange="setRebalParam('${k}',this.value)" style="width:58px;padding:5px 6px;border:1px solid var(--border);border-radius:8px;font-size:13px;background:var(--paper);color:var(--ink);">${unit}</label>`;
+  let h=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px;">
+    <div style="font-weight:600;font-size:15px;color:var(--ink);margin-bottom:4px;">⚖️ Rééquilibrage Bignon / Marennes</div>
+    <div style="font-size:12px;color:var(--ink2);margin-bottom:10px;">Vins à boire dans l'année (début d'apogée, apogée ou déclin) et « bons » : prix supérieur au seuil <b>ou</b> âge supérieur au seuil. Objectif : un mix équivalent dans les deux maisons.</div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;">${inp('prix','Prix >','€')}${inp('age','Âge >','ans')}</div>
+  </div>`;
+  if(st.err)return h+`<div style="padding:24px;text-align:center;color:var(--ink2);font-size:13px;">${st.err}</div>`;
+  const cell=(n,after,name)=>`<div style="flex:1;text-align:center;"><div style="font-size:11px;color:var(--ink3);">${name}</div><div style="font-size:18px;font-weight:700;color:var(--ink);">${n} <span style="color:var(--ink3);font-weight:400;">→</span> <span style="color:var(--rouge-m);">${after}</span></div></div>`;
+  h+=`<div style="display:flex;gap:8px;background:var(--paper2);border-radius:12px;padding:10px;margin-bottom:6px;">${cell(sm.before[sm.B],sm.after[sm.B],sm.bName)}${cell(sm.before[sm.M],sm.after[sm.M],sm.mName)}</div>
+  <div style="font-size:11px;color:var(--ink3);margin:0 2px 12px;">Bons vins à boire dans l'année, avant → après les ${st.list.length} transfert${st.list.length>1?'s':''} proposé${st.list.length>1?'s':''}.${sm.noData?` ${sm.noData} vin${sm.noData>1?'s':''} sans données d'apogée ignoré${sm.noData>1?'s':''}.`:''}</div>`;
+  if(!st.list.length)return h+`<div style="padding:24px;text-align:center;color:var(--ink2);font-size:13px;">✅ Les deux caves sont déjà équilibrées avec ces critères.</div>`;
+  const year=new Date().getFullYear();const mc={};
+  const STL={declin:'🍂 Déclin',apogee:'🌟 Apogée',debut_apogee:'🟡 Début apogée'};
+  st.list.forEach(it=>{
+    const w=db.wines.find(x=>x.id===it.wineId);if(!w)return;
+    const fc=getCave(it.from),tc=getCave(it.to);if(!fc||!tc)return;
+    const done=st.done.has(w.id);const stt=maturiteStatus(w);const age=w.millesime?year-w.millesime:null;
+    const inVrac=getCave(w.caveId)&&getCave(w.caveId).vrac;
+    h+=`<div style="background:var(--paper);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:8px;display:flex;align-items:center;gap:10px;${done?'opacity:.5;':''}">
+      <span style="flex-shrink:0;">${couleurPastille(w.couleur)}</span>
+      <div style="flex:1;min-width:0;">
+        <div style="font-weight:600;font-size:14px;color:var(--ink);${done?'text-decoration:line-through;':''}">${w.nom}${w.millesime?' '+w.millesime:''}</div>
+        <div style="font-size:11px;color:var(--ink2);margin-top:2px;">${[w.prix?(w.prixIA?'~':'')+w.prix+' €':null,age!==null?age+' ans':null,STL[stt]].filter(Boolean).join(' · ')}</div>
+        <div style="font-size:12px;color:var(--rouge-m);font-weight:600;margin-top:3px;">${fc.name} → ${tc.name}</div>
+        <div style="font-size:10px;color:var(--ink3);">${w.position?'Emplacement actuel : '+w.position+(((fc.clayettes[parsePos(w.position)?.ci]||{}).depth===2)?(w.depth===1?' AR':' AV'):''):''}</div>
+      </div>
+      ${_invMiniSchema(w,mc)}
+      ${done||inVrac?`<span style="font-size:11px;color:var(--ink3);flex-shrink:0;">✓ en Vrac</span>`:`<button onclick="rebalToVrac(${w.id})" title="Transférer en Cave Vrac" style="flex-shrink:0;background:var(--paper2);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:12px;font-weight:600;color:var(--ink2);cursor:pointer;">📦 Vrac</button>`}
+    </div>`;
+  });
+  return h;
 }
 
 // Force une position dans la vue transfert reco et re-render
